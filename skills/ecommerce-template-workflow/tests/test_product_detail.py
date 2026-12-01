@@ -277,6 +277,70 @@ class ProductDetailTest(unittest.TestCase):
         with Image.open(result['pages'][0]) as preview:
             self.assertEqual(preview.getpixel((0,0)),(217,195,152))
 
+    def test_generated_layout_preserves_typeset_pixels_and_places_original(self):
+        layout = self.root / 'layout.png'
+        plate = Image.new('RGB', (600, 750), (230, 210, 185))
+        ImageDraw.Draw(plate).rectangle((60, 90, 280, 180), fill=(72, 34, 43))
+        plate.save(layout)
+        page = {
+            'kind': 'hero', 'title': '仅用于验字', 'background': layout.name,
+            'generated_layout': {'source': 'APIMart test', 'copy_regions': [[.05, .08, .50, .26]]},
+            'product_layers': [{'image': self.src.name, 'anchor': [.55, .80], 'height': .38}],
+        }
+        text_page = {
+            'kind': 'specs', 'title': '规格', 'background': layout.name,
+            'generated_layout': page['generated_layout'], 'items': [{'label': '规格', 'text': '18 g'}],
+        }
+        run = self.run_series([page, text_page], '--long', include_product=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        with Image.open(result['pages'][0]) as preview:
+            self.assertEqual(preview.crop((0, 0, 600, 210)).tobytes(),
+                             plate.crop((0, 0, 600, 210)).tobytes())
+        with Image.open(result['pages'][1]) as preview:
+            self.assertEqual(preview.tobytes(), plate.tobytes())
+        report = json.loads(Path(result['report']).read_text())['pages'][0]
+        self.assertEqual(report['generated_layout']['source'], 'APIMart test')
+        self.assertEqual(report['product_integrity'][0]['changed_rgb_px'], 0)
+        self.assertEqual(report['product_integrity'][0]['changed_edges_px'], 0)
+
+        page['generated_layout']['copy_regions'] = [[.40, .52, .66, .78]]
+        overlap = self.run_series([page], include_product=False)
+        self.assertNotEqual(overlap.returncode, 0)
+        self.assertIn('商品碰到生成版面的文字区', overlap.stderr)
+
+    def test_generated_gallery_inserts_actual_crop_and_protects_copy(self):
+        plate = Image.new('RGB', (600, 750), (230, 210, 185))
+        ImageDraw.Draw(plate).rectangle((60, 90, 280, 180), fill=(72, 34, 43))
+        plate.save(self.root / 'layout.png')
+        photo = Image.new('RGB', (480, 240), (211, 165, 43))
+        ImageDraw.Draw(photo).rectangle((80, 90, 320, 140), fill=(124, 28, 21))
+        photo.save(self.root / 'crop.png')
+        item = {'label': '包材细节', 'image': 'crop.png', 'photo_region': [.1, .4, .9, .72]}
+        page = {
+            'kind': 'gallery', 'title': '包装细节', 'background': 'layout.png',
+            'generated_layout': {'source': 'APIMart test', 'copy_regions': [[.05, .08, .5, .26]]},
+            'items': [item],
+        }
+        run = self.run_series([page], include_product=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        with Image.open(result['pages'][0]) as preview:
+            self.assertEqual(preview.crop((60, 300, 540, 540)).tobytes(), photo.tobytes())
+            self.assertEqual(preview.crop((0, 0, 600, 300)).tobytes(),
+                             plate.crop((0, 0, 600, 300)).tobytes())
+        record = json.loads(Path(result['report']).read_text())['pages'][0]
+        self.assertEqual(record['placements'][0]['role'], 'packaging-photo')
+        self.assertEqual(record['product_integrity'][0]['changed_edges_px'], 0)
+        self.assertEqual(record['product_integrity'][0]['changed_rgb_px'], 0)
+
+        for overlap in ([.1, .11, .9, .4], [.3, .5, .92, .8]):
+            with self.subTest(overlap=overlap):
+                page['items'] = [item, item | {'photo_region': overlap}]
+                failure = self.run_series([page], include_product=False)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn('photo_region 与文字区或其他实拍留白重叠', failure.stderr)
+
     def test_product_guard_rejects_a_modified_label(self):
         run = subprocess.run([sys.executable, '-c', """
 from PIL import Image, ImageDraw

@@ -1,12 +1,13 @@
-> 更新：`ai-ecommerce-product-images` 现为纯本地提亮抠图；`apimart-ecommerce-product-cutout` 为独立的 APIMart 生成式抠图技能。总领工作流仍有其自身的 GPT 默认设置。
+> `ecommerce-template-workflow` 的详情图优先使用 APIMart。也可安装 `ecommerce-template-workflow-builtin`，直接用当前会话的内置图片生成器。
 
 # 商品图处理与模板套版 Agent Skills
 
-从真实商品原图出发，使用四个 Agent Skills 制作固定 PSB 主图、图文详情图或双商品拼图：
+这些 Agent Skills 使用真实商品原图制作固定 PSB 主图、图文详情图或双商品拼图。
 
 | 技能 | 用途 |
 | --- | --- |
 | `ecommerce-template-workflow` | 总领流程：GPT 内置白底/透明抠图，本地主图套版、图文详情图和双商品同平面拼图 |
+| `ecommerce-template-workflow-builtin` | 同一套主图、详情图、白底抠图和拼图流程，详情图和图片编辑直接使用会话内置工具 |
 | `ai-ecommerce-product-images` | 本地商品抠图、参考图取样调色、精修边缘，输出配套白底与透明 PNG |
 | `apimart-ecommerce-product-cutout` | APIMart 生成式抠图与包装文字核验 |
 | `psb-template-product-swap` | 透明商品素材处理和固定 PSB 母版套版 |
@@ -30,8 +31,16 @@ npx skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent 
 请先检查同名技能，避免误覆盖。安装后在 Agent 会话中调用 `$ecommerce-template-workflow`，提供真实商品原图并说明所需结果：
 
 - **主图**：使用固定 PSB 母版；例如“主标题买5赠一，底部大字双十二特惠”。
-- **详情图**：提供标题、卖点或构图参考；例如“做竖版详情图，商品居中，标题写‘商品展示’”。
+- **详情图**：提供标题、卖点或构图参考。技能会先用已配置的 APIMart，无法使用时直接用内置图片生成器。两种渠道都生成版面，实拍商品在本机放入。详见[详情图生成渠道](skills/ecommerce-template-workflow/references/image-generation.md#详情图生成渠道)。
 - **拼图**：提供两张真实商品原图；例如“拼图，图一在上、图二在下”。上下关系用同一地面上的前后错位表达，左右排列时底部对齐；两件商品各自保留接触阴影，不做无支撑的上下堆叠。
+
+### 单独安装纯内置工作流
+
+```bash
+npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-builtin psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
+```
+
+Windows PowerShell 使用 `npx.cmd`。需要全局安装时加 `--global`。新会话中调用 `$ecommerce-template-workflow-builtin`。两个工作流有各自的名称，可以同时安装。
 
 ## Codex 快速更新
 
