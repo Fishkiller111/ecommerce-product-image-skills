@@ -38,7 +38,7 @@ class LocalOriginalPreviewTests(unittest.TestCase):
             requested = {'header': '买5赠一', 'promo': '双十二特惠', 'badge': '商品\n展示',
                          'tag_1': '盒身展示', 'tag_2': '软管展示', 'tag_3': '包装细节'}
             copy.write_text(json.dumps(requested, ensure_ascii=False), encoding='utf-8')
-            env = {k: v for k, v in os.environ.items() if not k.upper().startswith('APIMART_')}
+            env = os.environ.copy()
             # Deliberately disable auto-mask for this test: the reviewed matching
             # outline must take precedence, and no model, network or API is needed.
             env.update(PYTHONUTF8='1', PSB_CUTOUT_BACKEND='unsupported')

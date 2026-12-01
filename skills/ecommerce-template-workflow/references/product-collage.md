@@ -23,7 +23,7 @@
 
 ## 本机执行
 
-在 Agent 内找到本技能目录 `WORKFLOW_DIR` 和同级 `psb-template-product-swap`，按后者说明配置 Python/依赖。抠图和合成默认都在本机执行，不调用 APIMart 或上传原照；macOS 原照使用系统 Vision，Windows 使用本地 CPU 模型，首次下载模型需联网。已带透明通道的真实 PNG 直接使用；不把白底照片当透明图，白色软管、盖子、包装边缘尤其要复核。
+在 Agent 内找到本技能目录 `WORKFLOW_DIR` 和同级 `psb-template-product-swap`，按后者说明配置 Python/依赖。抠图和合成默认都在本机执行，原照保存在本机；macOS 原照使用系统 Vision，Windows 使用本地 CPU 模型，首次下载模型需联网。已带透明通道的真实 PNG 直接使用；不把白底照片当透明图，白色软管、盖子、包装边缘尤其要复核。
 
 macOS（`PSB_PYTHON` 可指向已装依赖的解释器）：
 

@@ -63,6 +63,28 @@ def placement_layers(raw, base, background, min_height=.15):
     return layers
 
 
+def normalized_box(box, name):
+    if (not isinstance(box, list) or len(box) != 4 or
+            not all(type(v) in (int, float) and 0 <= v <= 1 for v in box) or
+            box[0] >= box[2] or box[1] >= box[3]):
+        raise ValueError(f'{name} 需要归一化的 [左,上,右,下] 矩形')
+    return box
+
+
+def boxes_overlap(a, b):
+    left, top, right, bottom = a
+    return right > b[0] and bottom > b[1] and left < b[2] and top < b[3]
+
+
+def generated_layout(raw):
+    fields(raw, 'copy_regions source', '生成排版')
+    regions = raw.get('copy_regions')
+    if not isinstance(regions, list) or not regions:
+        raise ValueError('生成排版需要标注实际可见的文字区域 copy_regions')
+    return {'copy_regions': [normalized_box(box, 'copy_regions') for box in regions],
+            'source': valid_text(raw.get('source', ''), '生成排版出处', True)}
+
+
 def read_manifest(path):
     spec = json.loads(path.read_text(encoding='utf-8-sig'))
     fields(spec, 'product palette width pages', '详情方案')
@@ -78,7 +100,7 @@ def read_manifest(path):
         raise ValueError('pages 须包含 1–12 张图')
     pages = []
     for page in raw:
-        fields(page, 'kind title subtitle background items product_layers scene_layout layout featured', '页面')
+        fields(page, 'kind title subtitle background items product_layers scene_layout layout featured generated_layout', '页面')
         kind = page.get('kind')
         if not isinstance(kind, str) or kind not in PANEL_TITLES:
             raise ValueError('页面 kind 无效')
@@ -88,10 +110,16 @@ def read_manifest(path):
         featured = page.get('featured', False)
         if 'featured' in page and (section_layout != 'grid' or type(featured) is not bool):
             raise ValueError('featured 仅用于 ingredients 的 grid，须为布尔值')
-        uses_scene_layout = 'scene_layout' in page or (kind == 'reasons' and 'background' in page)
+        generated = generated_layout(page['generated_layout']) if 'generated_layout' in page else None
+        if generated and (not page.get('background') or section_layout or 'scene_layout' in page):
+            raise ValueError('generated_layout 需要已验字的 background，不能叠加本地排版')
+        if generated and kind == 'documents':
+            raise ValueError('资质原件须使用对应的原件排版流程')
+        generated_gallery = generated is not None and kind == 'gallery'
+        uses_scene_layout = not generated and ('scene_layout' in page or (kind == 'reasons' and 'background' in page))
         items = page.get('items', [])
         max_items = MAX_ITEMS[kind] + featured
-        if uses_scene_layout and kind == 'hero':
+        if (uses_scene_layout or generated) and kind == 'hero':
             max_items = 4
         if not isinstance(items, list) or len(items) > max_items:
             raise ValueError(f'{kind} 每屏最多 {max_items} 项，内容超出时拆屏')
@@ -100,26 +128,34 @@ def read_manifest(path):
         bg = asset_path(page['background'], path.parent, 'background') if 'background' in page else None
         if bg and bg == product:
             raise ValueError('背景须使用独立的空场景')
-        if bg and kind in ('specs', 'gallery'):
+        if bg and not generated and kind in ('specs', 'gallery'):
             raise ValueError(f'{kind} 使用清晰浅底，请省略 background')
         if uses_scene_layout and (not bg or kind not in SCENIC_KINDS):
             raise ValueError('scene_layout 用于有独立背景的 hero、reasons 或 usage')
         layers = []
         if 'product_layers' in page:
-            if not bg or not (kind == 'hero' or uses_scene_layout):
+            if generated_gallery:
+                raise ValueError('生成排版实拍屏通过 items 提供照片和 photo_region')
+            if not bg or not (kind == 'hero' or uses_scene_layout or generated):
                 raise ValueError('product_layers 用于场景首屏、选择理由或场景说明屏')
-            layers = placement_layers(page['product_layers'], path.parent, bg, .08 if uses_scene_layout else .15)
-        needs_product = (kind == 'hero' or (kind == 'ingredients' and not section_layout)
+            layers = placement_layers(page['product_layers'], path.parent, bg, .08 if uses_scene_layout or generated else .15)
+        if generated and kind == 'hero' and not layers:
+            raise ValueError('生成排版首屏须指定真实透明商品的 product_layers')
+        needs_product = (kind == 'hero' or (kind == 'ingredients' and not (section_layout or generated))
                          or (kind == 'reasons' and uses_scene_layout))
         if needs_product and not (product or layers):
             raise ValueError(f'{kind} 需要真实商品原图或透明商品')
         normalized = []
+        occupied_regions = list(generated['copy_regions']) if generated_gallery else []
         for item in items:
-            fields(item, 'label text image source', f'{kind} 项目')
+            allowed = 'label text image source photo_region' if generated_gallery else 'label text image source'
+            fields(item, allowed, f'{kind} 项目')
             label = valid_text(item.get('label', ''), 'label', kind in ('reasons', 'usage', 'gallery'))
             body = valid_text(item.get('text', ''), 'text', kind != 'specs')
             image = asset_path(item['image'], path.parent, 'image') if 'image' in item else None
             origin = valid_text(item.get('source', ''), 'source', True)
+            if generated and image and not generated_gallery:
+                raise ValueError('生成排版的商品图请通过 product_layers 放入')
             if kind in ('gallery', 'documents') and not image:
                 raise ValueError(f'{kind} 每项都须提供实际图片')
             if section_layout == 'alternating' and not (label or body):
@@ -132,10 +168,19 @@ def read_manifest(path):
                 raise ValueError('usage 至少有说明或实际使用照片')
             if kind == 'usage' and sum(bool(x['image']) for x in normalized) + bool(image) > 1:
                 raise ValueError('usage 每屏使用一张实拍，多张实拍请拆屏')
-            normalized.append({'label': label, 'text': body, 'image': image, 'source': origin})
+            entry = {'label': label, 'text': body, 'image': image, 'source': origin}
+            if generated_gallery:
+                region = normalized_box(item.get('photo_region'), 'photo_region')
+                if any(boxes_overlap(region, occupied) for occupied in occupied_regions):
+                    raise ValueError('photo_region 与文字区或其他实拍留白重叠')
+                if image == bg:
+                    raise ValueError('生成版面与实拍照片须为独立的图片')
+                entry.update(photo_region=region, sha256=digest(image))
+                occupied_regions.append(region)
+            normalized.append(entry)
         if featured and not normalized[0]['image']:
             raise ValueError('featured 的第一项需要可核对的对应材料图')
-        if bg and kind == 'usage' and (not (product or layers) or any(item['image'] for item in normalized)):
+        if bg and not generated and kind == 'usage' and (not (product or layers) or any(item['image'] for item in normalized)):
             raise ValueError('usage 的独立背景仅用于无使用实拍的商品场景')
         subtitle = valid_text(page.get('subtitle', ''), 'subtitle', True)
         if uses_scene_layout:
@@ -147,6 +192,7 @@ def read_manifest(path):
             **({'layout': section_layout} if section_layout else {}),
             **({'featured': True} if featured else {}),
             **({'scene_layout': layout} if uses_scene_layout else {}),
+            **({'generated_layout': generated} if generated else {}),
         })
     return width, palette, product, pages
 
@@ -243,6 +289,8 @@ class Panel:
 
     def place(self, image, box, role, shadow=False):
         x,y,r,b = self.rect(box)
+        if r <= x or b <= y:
+            raise ValueError('图片留白过小，请增大相对范围')
         asset = ImageOps.contain(image,(r-x,b-y),method=Image.Resampling.LANCZOS)
         tw,th = asset.size
         left,top = x+(r-x-tw)//2,y+(b-y-th)//2
@@ -256,19 +304,28 @@ class Panel:
     def add_asset(self, asset, origin, role, original_size, scaled_size, ungraded=None):
         x,y = origin
         box = (x,y,x+asset.width,y+asset.height)
-        if role == 'product':
+        if role in ('product', 'packaging-photo'):
             reference = Image.alpha_composite(self.canvas.crop(box),asset)
             self.layers.append((origin,asset,reference,ungraded))
         self.canvas.alpha_composite(asset,origin)
         self.placements.append({'role':role,'rect':list(box),
                                 'detail':detail_review(original_size,scaled_size,False)})
 
-    def scenic_hero(self, page, product):
+    def scenic_hero(self, page, product, background=None):
         layout = page.get('scene_layout')
-        self.canvas = ImageOps.fit(open_asset(page['background']),self.canvas.size,
-                                   method=Image.Resampling.LANCZOS,centering=(.5 if layout else .34,.5))
+        generated = page.get('generated_layout')
+        if background is None:
+            background = open_asset(page['background'])
+        self.canvas = ImageOps.fit(background, self.canvas.size, method=Image.Resampling.LANCZOS,
+                                   centering=(.5 if layout or generated else .34, .5))
         self.draw = ImageDraw.Draw(self.canvas)
+        if generated and page['kind'] == 'gallery':
+            for item in page['items']:
+                self.place(open_asset(item['image']), item['photo_region'], 'packaging-photo')
+            return
         instructions = page['product_layers']
+        if generated and not instructions:
+            return
         assets = [open_asset(line['image']) for line in instructions] if instructions else [product]
         if not instructions:
             if layout:
@@ -294,7 +351,8 @@ class Panel:
                 layer = layer.crop(layer.getchannel('A').getbbox())
             cx,ground = (round(f*n) for f,n in zip(line['anchor'],(self.w,self.h)))
             x,y = cx-layer.width//2,ground-layer.height
-            if not (4 <= x and x+layer.width+4 <= self.w and self.h*.225 <= y and ground <= self.h-4):
+            min_top = 4 if generated else self.h * .225
+            if not (4 <= x and x+layer.width+4 <= self.w and min_top <= y and ground <= self.h-4):
                 raise ValueError('商品碰到画布边缘或标题区，请调整摆位')
             padded = ImageOps.expand(layer,border=4,fill=(0,0,0,0))
             prepared.append((padded,(x-4,y-4),asset.size,scaled_size))
@@ -302,8 +360,8 @@ class Panel:
         contact = Image.new('RGBA',self.canvas.size)
         cast_draw = ImageDraw.Draw(cast)
         contact_draw = ImageDraw.Draw(contact)
-        if layout:
-            falloff = layout['light']['falloff']
+        if layout or generated:
+            falloff = layout['light']['falloff'] if layout else 0
             spread = (.10,.34) if falloff > 0 else (.34,.10) if falloff < 0 else (.22,.22)
             contact_spread, contact_opacity = (.032, .032), 136
         else:
@@ -329,10 +387,14 @@ class Panel:
             if ungraded is not None:
                 asset = relight_product(ungraded, xy, self.w, layout['light'])
             self.add_asset(asset,xy,'product',source_size,scaled_size,ungraded)
-        if layout:
-            for left,top,right,bottom in draw_scene_copy(self, page):
+        if layout or generated:
+            copy_regions = ([self.rect(box) for box in generated['copy_regions']] if generated
+                            else draw_scene_copy(self, page))
+            for copy_box in copy_regions:
                 for (x,y),asset,*_ in self.layers:
-                    if right > x and bottom > y and left < x+asset.width and top < y+asset.height:
+                    if boxes_overlap(copy_box, (x, y, x+asset.width, y+asset.height)):
+                        if generated:
+                            raise ValueError('商品碰到生成版面的文字区，请调整留白或 product_layers')
                         raise ValueError('场景文案区碰到商品，请调整 copy_position 或 product_layers')
             return
         self.text(page['title'],(.21,.072,.96,.171),.116,.039,1,color=(57,47,30),title=True)
@@ -482,8 +544,11 @@ def render_panel(width, palette, page, product):
         return render_section(width, palette, page)
     kind = page['kind']
     items = page['items']
-    scenic = (kind == 'hero' and page['background'] is not None) or 'scene_layout' in page
-    if 'scene_layout' in page:
+    background = open_asset(page['background']) if 'generated_layout' in page else None
+    scenic = background is not None or (kind == 'hero' and page['background'] is not None) or 'scene_layout' in page
+    if background is not None:
+        ratio = background.height / background.width
+    elif 'scene_layout' in page:
         ratio = 1.25
     elif scenic:
         ratio = 1.35
@@ -502,7 +567,7 @@ def render_panel(width, palette, page, product):
     bg = page['background']
 
     if scenic:
-        panel.scenic_hero(page,product)
+        panel.scenic_hero(page, product, background)
     elif kind == 'reasons':
         draw_scene_copy(panel, page)
     elif kind == 'hero':

@@ -1,68 +1,40 @@
-> 更新：`ai-ecommerce-product-images` 现为纯本地提亮抠图；`apimart-ecommerce-product-cutout` 为独立的 APIMart 生成式抠图技能。总领工作流仍有其自身的 GPT 默认设置。
-
 # 商品图处理与模板套版 Agent Skills
 
-从真实商品原图出发，使用四个 Agent Skills 制作固定 PSB 主图、图文详情图或双商品拼图：
+这是使用会话内置图片工具的发行版。商品详情图用内置图片生成器排版和布景，商品实拍在本机合成。单独白底与透明抠图用内置图片编辑，固定 PSB 主图及拼图在本机处理。
 
 | 技能 | 用途 |
 | --- | --- |
-| `ecommerce-template-workflow` | 总领流程：GPT 内置白底/透明抠图，本地主图套版、图文详情图和双商品同平面拼图 |
-| `ai-ecommerce-product-images` | 本地商品抠图、参考图取样调色、精修边缘，输出配套白底与透明 PNG |
-| `apimart-ecommerce-product-cutout` | APIMart 生成式抠图与包装文字核验 |
-| `psb-template-product-swap` | 透明商品素材处理和固定 PSB 母版套版 |
+| `ecommerce-template-workflow` | 白底与透明抠图、固定 PSB 主图、分屏详情图及双商品拼图 |
+| `psb-template-product-swap` | 保留实拍的固定 PSB 母版套版 |
+| `ai-ecommerce-product-images` | 本机商品抠图、提亮、参考调色、精修边缘和白底合成 |
 
 ## 安装
 
-需要 Node.js 22.20 或更新版本，以及终端可调用的 Git。在目标项目目录运行：
+准备 Node.js 22.20 或更新版本及 Git。在工作项目目录执行：
 
 ```bash
-npx skills add Fishkiller111/ecommerce-product-image-skills
+npx --yes skills@1.8.1 add https://github.com/Fishkiller111/ecommerce-product-image-skills/tree/builtin-only --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
 ```
 
-按提示选择 `ecommerce-template-workflow` 和 `psb-template-product-swap` 即可使用总领流程；若需要直接点名 `$ai-ecommerce-product-images`，请一并安装该技能。Windows PowerShell 若提示 `npx.ps1` 被执行策略阻止，可改用 `npx.cmd skills add Fishkiller111/ecommerce-product-image-skills`，无需修改执行策略。
-
-需要在 Codex 全局安装时，可使用：
-
-```bash
-npx skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent codex --global --yes
-```
-
-请先检查同名技能，避免误覆盖。安装后在 Agent 会话中调用 `$ecommerce-template-workflow`，提供真实商品原图并说明所需结果：
-
-- **主图**：使用固定 PSB 母版；例如“主标题买5赠一，底部大字双十二特惠”。
-- **详情图**：提供标题、卖点或构图参考；例如“做竖版详情图，商品居中，标题写‘商品展示’”。
-- **拼图**：提供两张真实商品原图；例如“拼图，图一在上、图二在下”。上下关系用同一地面上的前后错位表达，左右排列时底部对齐；两件商品各自保留接触阴影，不做无支撑的上下堆叠。
-
-## Codex 快速更新
-
-**已安装旧版？先确认 GitHub 已发布所需版本，再把对应系统的一行发给 Codex，让它在原先安装 Skill 的项目根目录执行。** 仓库未发布时，GitHub 安装仍是旧版，应使用本次本地更新包。以下命令更新四个技能目录；有手工改动请先备份。
-
-macOS / Linux：
-
-```bash
-npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
-```
-
-Windows PowerShell（用 `npx.cmd`，无需改执行策略）：
+Windows PowerShell：
 
 ```powershell
-npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
+npx.cmd --yes skills@1.8.1 add https://github.com/Fishkiller111/ecommerce-product-image-skills/tree/builtin-only --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
 ```
 
-- **原来是全局安装**：在同一条命令末尾加 `--global`。否则不要加，以免留下项目级和全局两份。
-- 命令包含 `ai-ecommerce-product-images`，以同步直接点名的白底技能。更新不会调用图片服务，也不要求 API Key。若原来有多个同名副本，先确认实际生效位置。
-- 安装完成后新开一个 Codex 会话，调用 `$ai-ecommerce-product-images`，提供商品原照及可选参考图。新版安装目录内含 `scripts/finish_recipe.py` 和 `references/reference-finishing.md`。
+原先全局安装或需要全局使用时加 `--global`。已有同名技能时，先确认当前会话实际读取的位置，并备份手工改动。安装后打开新会话，调用 `$ecommerce-template-workflow`。
 
-## 运行条件和边界
+## 制作商品图
 
-- 本地抠图使用 Python 3、Pillow 和 NumPy。参考取样调色需要 OpenCV，边缘去灰需要 SciPy。用保存的蒙版、轮廓和色样复跑时核对原图指纹，步骤见 [参考调色与修边](skills/ai-ecommerce-product-images/references/reference-finishing.md)。
-- 直接调用本地抠图技能时，商品图只在本机提亮和抠图；总领工作流的单独白底/透明任务仍按其 GPT 流程执行。
-- APIMart 抠图需要上传照片并可能计费；生成结果必须对照核验包装字体和文字，无法核验不能作为保真成品。
-- macOS：Python 3.11+、`requirements.txt`、系统中文字体；自动抠图需 macOS 14+ Vision 和 Xcode Command Line Tools。Windows 10 64 位：建议 Python 3.12 64 位和 `requirements-windows.txt`，使用 `run.bat` 或直接用 Python 运行。Windows 本地 CPU 抠图基于 rembg/ONNX Runtime，仅生成蒙版；首次使用需联网下载 `u2netp` 模型。Windows 字体缺失、ONNX DLL 缺失或自动抠图失败时应先解决依赖或使用已核对的透明 PNG。模型权重和训练数据许可应另行核对。具体命令见套版 Skill。
-- Windows Server CI 测试不代表 Windows 10 真机已经验收；部署前请在目标设备执行真实素材的抠图、中文排版和上架复核。
-- 包含固定 PSB 母版及其原有版式和品牌文字；请确认使用场景和授权。模板采用文件哈希与图层配置校验，不能随意替换。
-- 商品身份、包装文字、边缘和清晰度需人工核对。AI 重绘导致文字或细节不可靠时，只能制作标记“勿上架”的效果样张，不能当作实拍或可上架成品。
-- 拼图地面与阴影为二维视觉合成，不是物理仿真；旧主图与详情图套版可能额外添加整体阴影，联动产物暂只作版式预览。
-- 流程输出为扁平 PNG，不生成可编辑的 PSB。活动文案和其他声明需由使用者核实。
+- **详情图**提供商品实拍、标题和可核对的卖点。内置生成器逐屏生成背景、文字和插图，放入原商品后检查包装保真、文字和拼接。[详情图流程](skills/ecommerce-template-workflow/references/product-detail.md)
+- **白底或透明抠图**提供本次原照。内置编辑后逐项核对包装；需要配套白底时，用已通过复核的透明图在本机合成。[白底和透明抠图流程](skills/ecommerce-template-workflow/references/gpt-cutout.md)
+- **主图**提供商品原照或已核验的透明图和文案，用固定 PSB 母版生成 1440 × 1440 PNG。[PSB 套版流程](skills/psb-template-product-swap/SKILL.md)
+- **拼图**提供两张真实原照和摆放顺序。成图用同一支撑平面及自然接触阴影。[拼图流程](skills/ecommerce-template-workflow/references/product-collage.md)
 
-项目中的 `SKILL.md` 分别保留各技能的详细使用方法与边界。AI 图像服务的可用性、模型和价格可能变化，请以服务商当前配置为准。
+## 运行条件
+
+- 生成和编辑依赖当前会话提供的图片工具，使用时无需配置 API Key。严格本地的任务可以使用本机流程。
+- 本机渲染用 Python 3.11+ 和技能依赖。详情图的轮廓核验另需 `opencv-python-headless`。
+- macOS 本机分割使用 Vision，需 macOS 14+ 与 Xcode 命令行工具。Windows 建议 Python 3.12 64 位，安装技能目录中的 `requirements-windows.txt`。Windows 本地分割首次运行需下载 CPU 模型，已核验的透明 PNG 可直接使用。
+
+发布商品图前，以原照及商品资料核对包装、产品信息和宣称。技术检查记录在输出目录的复核文件。

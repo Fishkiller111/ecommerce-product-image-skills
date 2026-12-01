@@ -1,7 +1,7 @@
 name: Windows compatibility
 on:
   push:
-    branches: [main]
+    branches: [builtin-only]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -44,6 +44,10 @@ jobs:
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing skill $name" }
             }
             $workflow = Join-Path $target '.agents\skills\ecommerce-template-workflow'
+            $installedSkills = @(Get-ChildItem (Join-Path $target '.agents\skills') -Directory)
+            if ($installedSkills.Count -ne 3) { throw "Expected exactly three built-in edition skills" }
+            $generation = Join-Path $workflow 'references\image-generation.md'
+            if (!(Select-String -Path $generation -SimpleMatch '直接调用当前会话的内置图片生成器' -Quiet)) { throw "Missing built-in generation route" }
             $protocol = Join-Path $workflow 'references\gpt-cutout.md'
             if (!(Test-Path $protocol) -or !(Test-Path (Join-Path $workflow 'scripts\composite_white.py'))) { throw "Missing workflow GPT cutout support" }
             if (-not (Select-String -Path $protocol -SimpleMatch 'v2026-11-19-gpt-cutout-1' -Quiet)) { throw "Wrong workflow GPT cutout protocol version" }
@@ -106,7 +110,7 @@ jobs:
           New-Item -ItemType Directory -Force $target | Out-Null
           Push-Location $target
           try {
-            npx --yes skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent codex --copy --yes
+            npx --yes skills@1.8.1 add https://github.com/Fishkiller111/ecommerce-product-image-skills/tree/builtin-only --skill '*' --agent codex --copy --yes
             if ($LASTEXITCODE -ne 0) { throw "Public npx installation failed: $LASTEXITCODE" }
             foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing public skill $name" }
@@ -126,7 +130,7 @@ jobs:
           New-Item -ItemType Directory -Force $target | Out-Null
           Push-Location $target
           try {
-            npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
+            npx.cmd --yes skills@1.8.1 add https://github.com/Fishkiller111/ecommerce-product-image-skills/tree/builtin-only --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
             if ($LASTEXITCODE -ne 0) { throw "npx.cmd installation failed: $LASTEXITCODE" }
             foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing fallback skill $name" }
