@@ -16,6 +16,7 @@ SCRIPT=Path(__file__).resolve().parents[1]/'scripts'/'local_product.py'
 sys.path.insert(0, str(SCRIPT.parent))
 import local_product
 
+
 class LocalProductTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='商品图 测试 '); self.root=Path(self.temp.name)
@@ -39,6 +40,87 @@ class LocalProductTest(unittest.TestCase):
         self.assertEqual(expected.tobytes(),white.tobytes())
         report=json.loads((out/'review.json').read_text(encoding='utf-8')); self.assertEqual(report['review_status'],'待人工复核');self.assertEqual(report['upscale_ratio'],1)
         self.run_tool(src,'--out',out,ok=False)
+
+    def test_canvas_fills_and_corrects_small_tilt_in_both_orientations(self):
+        for direction, size in [('horizontal', (330, 96)), ('vertical', (96, 330))]:
+            with self.subTest(direction=direction):
+                source = self.root / f'{direction}.png'
+                packshot = Image.new('RGBA', size, (148, 106, 73, 255))
+                tilted = packshot.rotate(-4, resample=Image.Resampling.BICUBIC, expand=True)
+                canvas = Image.new('RGBA', (440, 440))
+                canvas.alpha_composite(tilted, ((440-tilted.width)//2, (440-tilted.height)//2))
+                canvas.save(source)
+                out = self.root / direction
+                self.run_tool(source, '--out', out, '--size', '320', '--strength', 0, '--sharpness', 0)
+                report = json.loads((out/'review.json').read_text(encoding='utf-8'))
+                self.assertAlmostEqual(report['framing']['rotation_degrees'], 4, delta=.25)
+                self.assertAlmostEqual(report['framing']['actual_fill'], .96, delta=.003)
+                with Image.open(out/'transparent.png') as transparent, Image.open(out/'white.png') as white:
+                    alpha = transparent.getchannel('A')
+                    self.assertEqual(local_product.alignment_angle(alpha.crop(alpha.getbbox())), 0)
+                    expected = Image.new('RGB', white.size, 'white')
+                    expected.paste(transparent, mask=alpha)
+                    self.assertIsNone(ImageChops.difference(expected, white).getbbox())
+                preserve = out.with_name(direction+'-preserve')
+                self.run_tool(source, '--out', preserve, '--size', '320', '--keep-tilt')
+                report = json.loads((preserve/'review.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['framing']['rotation_degrees'], 0)
+
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'surface retouch requires OpenCV')
+    def test_stain_cleanup_changes_only_expected_pixels_and_preserves_print(self):
+        source = self.root / 'stained.png'
+        image = Image.new('RGBA', (260, 360))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((30, 24, 230, 332), fill=(224, 219, 211, 255))
+        draw.rectangle((31, 42, 229, 147), fill=(30, 142, 124, 255))
+        draw.ellipse((58, 244, 62, 248), fill=(103, 93, 78, 255))
+        draw.ellipse((120, 90, 125, 95), fill=(32, 20, 21, 255))
+        draw.ellipse((84, 162, 92, 170), fill=(221, 208, 158, 255))
+        for left in (154, 160, 166, 172):
+            draw.rectangle((left, 225, left+2, 234), fill=(20, 20, 20, 255))
+        image.save(source)
+        out = self.root / 'cleaned'
+        self.run_tool(source, '--out', out, '--strength', 0, '--sharpness', 0,
+                      '--stain-point', 122, 92, 4)
+        with Image.open(out/'native_original_rgba.png') as before, Image.open(out/'native_enhanced_rgba.png') as after:
+            self.assertIsNone(ImageChops.difference(before.getchannel('A'), after.getchannel('A')).getbbox())
+            self.assertGreater(after.getpixel((60-30, 246-24))[0], 211)
+            self.assertGreater(after.getpixel((122-30, 92-24))[1], 128)
+            for rect in ((80, 158, 96, 175), (151, 222, 178, 238)):
+                box = tuple(value - (30 if index%2 == 0 else 24) for index, value in enumerate(rect))
+                self.assertIsNone(ImageChops.difference(before.crop(box).convert('RGB'),
+                                                         after.crop(box).convert('RGB')).getbbox())
+        report = json.loads((out/'review.json').read_text(encoding='utf-8'))
+        self.assertGreater(report['retouch']['pixels_changed'], 1)
+        self.assertEqual(len(report['retouch']['regions']), 2)
+
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'surface retouch requires OpenCV')
+    def test_confirmed_stain_radius_keeps_cap_ribs_outside_true_spot(self):
+        image = Image.new('RGBA', (160, 128))
+        draw = ImageDraw.Draw(image)
+        for x in range(image.width):
+            shade = 27 if x % 8 < 4 else 0
+            draw.line((x, 0, x, image.height-1), fill=(225-shade, 216-shade, 204-shade, 255))
+        stained = image.copy()
+        ImageDraw.Draw(stained).rectangle((77, 58, 81, 62), fill=(92, 71, 55, 255))
+        fixed, report = local_product.clean_surface(stained, [(79, 60, 9)], automatic=False)
+        self.assertEqual(report['pixels_changed'], 25)
+        self.assertEqual(report['regions'], [[77, 58, 82, 63]])
+        self.assertEqual(fixed.tobytes(), image.tobytes())
+
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'surface retouch requires OpenCV')
+    def test_confirmed_stain_at_unrecoverable_color_corner_is_left_intact(self):
+        image = Image.new('RGBA', (120, 120), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((60, 0, 119, 59), fill='#23ab86')
+        draw.rectangle((0, 60, 59, 119), fill='#cb788c')
+        draw.rectangle((60, 60, 119, 119), fill='#f0bf72')
+        draw.rectangle((58, 58, 62, 62), fill='#141810')
+        fixed, report = local_product.clean_surface(image, [(60, 60, 9)], automatic=False)
+        self.assertEqual(report['pixels_changed'], 0)
+        self.assertTrue(report['unmatched_points'] or report['unrepaired_regions'])
+        self.assertEqual(fixed.tobytes(), image.tobytes())
+
     def test_manual_matte_and_mismatched_mask(self):
         src=self.root/'source.png';Image.new('RGB',(100,80),(120,80,50)).save(src)
         mask=Image.new('L',(100,80),0); ImageDraw.Draw(mask).rectangle((25,10,75,70),fill=255); mask.save(self.root/'mask.png')
@@ -213,8 +295,8 @@ class LocalProductTest(unittest.TestCase):
         examples = install / 'examples'
         scripts.mkdir(parents=True)
         examples.mkdir()
-        for name in ('local_product.py', 'finish_recipe.py', 'product_edges.py'):
-            shutil.copyfile(SCRIPT.with_name(name), scripts / name)
+        for script in SCRIPT.parent.glob('*.py'):
+            shutil.copyfile(script, scripts / script.name)
         source = self.root / 'original.png'
         Image.new('RGB', (100, 80), (120, 80, 50)).save(source)
         recipe = examples / 'confirmed.json'

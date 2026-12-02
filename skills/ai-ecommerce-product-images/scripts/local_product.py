@@ -16,6 +16,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageCms, ImageEnhance, ImageFilter, ImageOps
 from product_edges import refine_product_mask
+from product_finishing import alignment_angle, clean_surface, fit_canvas
 from finish_recipe import (
     antialias_opaque_mask, decontaminate_opaque_edge, outline_mask, palette_grade, remove_fringe,
 )
@@ -377,10 +378,16 @@ def main():
     p.add_argument('--matte-whitepoint',type=int,default=255,help='高于此 alpha 阈值的像素设不透明；默认不处理')
     p.add_argument('--strength',type=float,default=1.0,help='调色强度 0–1.5，0 保留原色')
     p.add_argument('--sharpness',type=float,default=.25,help='安全范围内的细节增强 0–1，0 关闭')
-    p.add_argument('--size',type=int,default=1440); p.add_argument('--fill',type=float,default=.86)
+    p.add_argument('--size',type=int,default=1440); p.add_argument('--fill',type=float,default=.96)
+    tilt = p.add_mutually_exclusive_group()
+    tilt.add_argument('--keep-tilt', action='store_true', help='保留有意摆放的倾斜角度')
+    tilt.add_argument('--rotate', type=float, help='指定输出旋转角度，逆时针为正')
+    p.add_argument('--keep-stains', action='store_true', help='关闭自动污迹清理')
+    p.add_argument('--stain-point', action='append', default=[], type=int, nargs=3, metavar=('X','Y','RADIUS'),
+                   help='确认的污点位置和搜索半径，使用 EXIF 校正后的原图坐标，可重复')
     p.add_argument('--upscale-limit',type=float,default=2.0,help='插值放大上限 1–3 倍；不创造原图细节')
     a=p.parse_args()
-    if not 0<=a.contract<=8 or not 0<=a.feather<=5 or not 0<=a.matte_blackpoint<a.matte_whitepoint<=255 or not 0<=a.strength<=1.5 or not 0<=a.sharpness<=1 or not 256<=a.size<=4096 or not .3<=a.fill<=.95 or not 1<=a.upscale_limit<=3:
+    if not 0<=a.contract<=8 or not 0<=a.feather<=5 or not 0<=a.matte_blackpoint<a.matte_whitepoint<=255 or not 0<=a.strength<=1.5 or not 0<=a.sharpness<=1 or not 256<=a.size<=4096 or not .3<=a.fill<=.98 or not 1<=a.upscale_limit<=3 or (a.rotate is not None and not -180<=a.rotate<=180):
         p.error('参数超出允许范围')
     source=a.source.expanduser().resolve(strict=True); out=a.out.expanduser().absolute()
     if out.exists(): p.error('输出目录已存在，不能覆盖')
@@ -437,18 +444,28 @@ def main():
     neutral = neutral_sample(im, mask, tuple(a.neutral_rect)) if a.strength and a.neutral_rect else None
     im.putalpha(mask)
     raw=im.crop(bbox)
+    points = [(x-bbox[0], y-bbox[1], radius) for x, y, radius in a.stain_point]
+    try:
+        cleaned, retouch = clean_surface(raw, points, automatic=not a.keep_stains)
+    except ValueError as exc:
+        p.error(str(exc))
+    for key in ('regions', 'unrepaired_regions'):
+        retouch[key] = [[l+bbox[0], t+bbox[1], r+bbox[0], b+bbox[1]]
+                        for l, t, r, b in retouch.get(key, [])]
+    retouch['unmatched_points'] = [[x+bbox[0], y+bbox[1], radius]
+                                   for x, y, radius in retouch.get('unmatched_points', [])]
     tone = {
         'method': 'adaptive' if a.strength else 'preserve-exposure-and-color',
         'strength': a.strength, 'sharpness': a.sharpness, 'alpha_unchanged': True,
     }
     if samples is not None and neutral is None:
-        enhanced, grade = palette_base(raw, a.strength)
+        enhanced, grade = palette_base(cleaned, a.strength)
     else:
-        enhanced, grade = adaptive_grade(raw, a.strength, neutral)
+        enhanced, grade = adaptive_grade(cleaned, a.strength, neutral)
     tone.update(grade)
     enhanced = sharpen_interior(enhanced, a.sharpness, reference_palette=samples is not None and neutral is None)
     if samples is not None:
-        enhanced=palette_grade(raw,samples,bbox[:2],enhanced)
+        enhanced=palette_grade(cleaned,samples,bbox[:2],enhanced)
         tone.update(method='reference-palette',samples=len(samples))
     if fringe:
         enhanced=remove_fringe(enhanced,fringe)
@@ -456,10 +473,9 @@ def main():
     if recover_edge:
         enhanced = decontaminate_opaque_edge(enhanced)
     tone.update(tone_measurements(raw,enhanced))
-    # Native master preserves source pixels and provides a reliable basis for review.
-    scale=min(a.size*a.fill/max(enhanced.size),a.upscale_limit)
-    target=enhanced.resize(tuple(max(1,round(v*scale)) for v in enhanced.size),Image.Resampling.LANCZOS)
-    trans=Image.new('RGBA',(a.size,a.size),(0,0,0,0)); trans.alpha_composite(target,((a.size-target.width)//2,(a.size-target.height)//2))
+    # Preserve the source orientation in the native master. Both square exports share the adjusted layer.
+    angle = a.rotate if a.rotate is not None else (0.0 if a.keep_tilt else alignment_angle(raw.getchannel('A')))
+    trans, target_size, scale = fit_canvas(enhanced, a.size, a.fill, a.upscale_limit, angle)
     white=Image.new('RGB',trans.size,'white');white.paste(trans,mask=trans.getchannel('A'))
     dark=Image.new('RGB',trans.size,(48,48,48));dark.paste(trans,mask=trans.getchannel('A'))
     out.mkdir(parents=True,exist_ok=False)
@@ -470,7 +486,11 @@ def main():
         ('transparent', trans), ('white', white), ('preview_dark', dark),
     ):
         image.save(out/f'{name}.png', icc_profile=icc_profile)
-    report={'source':str(source),'source_sha256':sha,'source_size':list(im.size),'subject_bbox':list(bbox),'mask_backend':mode,'contract_px':a.contract,'feather_px':a.feather,'matte_blackpoint':a.matte_blackpoint,'matte_whitepoint':a.matte_whitepoint,'tone':tone,'canvas':a.size,'actual_subject_px':list(target.size),'upscale_ratio':round(scale,3),'review_status':'待人工复核','note':'保留原商品像素进行调色；插值不可创造细节。须核对文字、包装边缘及色彩。'}
+    report={'source':str(source),'source_sha256':sha,'source_size':list(im.size),'subject_bbox':list(bbox),'mask_backend':mode,'contract_px':a.contract,'feather_px':a.feather,'matte_blackpoint':a.matte_blackpoint,'matte_whitepoint':a.matte_whitepoint,'tone':tone,'canvas':a.size,'actual_subject_px':list(target_size),'upscale_ratio':round(scale,3),'review_status':'待人工复核','note':'须核对文字、局部精修、商品方向及包装边缘。插值不可创造细节。'}
+    report['framing'] = {'target_fill': a.fill, 'actual_fill': round(max(target_size)/a.size, 4),
+                         'rotation_degrees': angle, 'rotation_mode': 'manual' if a.rotate is not None
+                         else ('preserve' if a.keep_tilt else 'auto')}
+    report['retouch'] = retouch
     report['color_space'] = color_space
     report['edge'] = {
         'mode': 'guided' if refined else ('opaque' if opaque_edge else 'preserve'),
