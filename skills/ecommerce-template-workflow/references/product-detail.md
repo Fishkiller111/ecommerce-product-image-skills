@@ -54,7 +54,7 @@
       "background": "assets/首屏排版.png",
       "generated_layout": {
         "copy_regions": [[0.08, 0.12, 0.89, 0.43]],
-        "source": "APIMart gpt-image-2-official · 对应任务编号"
+        "source": "APIMart gpt-image-2.5-ext · 1K · 对应任务编号"
       },
       "product_layers": [
         {"image": "assets/外盒透明图.png", "anchor": [0.5, 0.79], "height": 0.25}

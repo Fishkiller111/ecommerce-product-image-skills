@@ -26,9 +26,9 @@
 
 ## APIMart 详情图排版
 
-- 文生图首选 `gpt-image-2-official`，手机详情通常用 **4:5、2K、high**。只发送场景、排版约束和逐行定稿文案。商品原照与透明图在本地保留。接口参考 [图片生成](https://docs.apimart.ai/en/api-reference/images/gpt-image-2/official.md)和[任务查询](https://docs.apimart.ai/en/api-reference/tasks/status.md)。
+- 详情版面文生图默认发送 `"model": "gpt-image-2.5-ext"`、`"resolution": "1K"`、`"version": "flare"`、`"size": "4:5"` 和 `"n": 1`，分辨率用大写 K。只发送场景、排版约束和逐行定稿文案。商品原照与透明图在本地保留。接口参考 [Ext 图片生成](https://docs.apimart.ai/en/api-reference/images/gpt-image-2.5-ext/generation)和[任务查询](https://docs.apimart.ai/en/api-reference/tasks/status.md)。
 - 每屏提示词写明标题、正文与信息层级，以及主光、材质和商品落点。要求模型在图内直接排出全部指定文字，并留出真实商品所需的宽、高与台面。商品陈列位只保留布景和支撑面。实拍近景位可按照片比例预留浅色衬底或细线框，框内需留空。排除占位符、虚构商品和额外文字。同组提示词沿用配色、主光和排版语言。
-- 用已有 APIMart 连接，或在安装了 Pillow 的环境用下方脚本，凭据从 `APIMART_API_KEY` 读取。脚本在 PNG 旁保存 `.task.json`，轮询或下载中断时按相同参数和路径继续本次任务。状态未知时先查供应商记录。完成后及时保存文件，并保留本地版面和任务编号。
+- 用已有 APIMart 连接，或在安装了 Pillow 的环境用下方脚本，凭据从 `APIMART_API_KEY` 读取。脚本在 PNG 旁保存 `.task.json`，轮询或下载中断时按相同参数和路径继续本次任务。用新版脚本续查旧版任务时省略旧 `--quality` 参数，保留原提示词、画幅、分辨率选项和输出路径。状态未知时先查供应商记录。完成后及时保存文件，并保留本地版面和任务编号。
 - 放大检查实际文字，再缩到手机宽度检查可读性。错字、臆加内容、商品位被占或文字与实拍相撞时，针对问题调整提示词，用新路径生成对应屏。验收通过后按 [生成版面合成](product-detail.md#生成版面与商品合成) 放入本地实拍并导出。凭据与临时下载地址留在运行环境。
 
 ```bash

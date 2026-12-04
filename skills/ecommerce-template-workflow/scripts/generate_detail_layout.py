@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from PIL import Image
 
 API = 'https://api.apimart.ai/v1'
-MODEL = 'gpt-image-2-official'
+MODEL = 'gpt-image-2.5-ext'
 
 
 class LayoutError(Exception):
@@ -46,17 +46,21 @@ def write_receipt(path, receipt, *, reserve=False):
         staged.replace(path)
 
 
-def submit_or_resume(receipt_path, payload, key):
+def submit_or_resume(receipt_path, payload, key, *, legacy_request=None):
     try:
         write_receipt(receipt_path, {'request': payload, 'status': 'submitting'}, reserve=True)
     except FileExistsError:
         receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-        if receipt.get('request') != payload:
-            raise LayoutError('原任务参数与本次请求不同；修改提示词时请使用新输出文件。')
+        recorded = receipt.get('request')
+        if recorded != payload and (
+            legacy_request is None or not isinstance(recorded, dict)
+            or any(recorded.get(field) != value for field, value in legacy_request.items())
+        ):
+            raise LayoutError('原任务参数与本次请求不同；修改参数时请使用新输出文件。')
         task_id = receipt.get('task_id')
         if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
             raise LayoutError('原提交状态未知，请先在 APIMart 核对任务记录。')
-        return task_id
+        return receipt
 
     try:
         result = api_request('/images/generations', key, payload)
@@ -64,11 +68,13 @@ def submit_or_resume(receipt_path, payload, key):
         if error.code in (400, 401, 402, 403, 422, 429):
             receipt_path.unlink()
         raise
-    task_id = result['data'][0]['task_id']
+    data = result['data']
+    task_id = data['id'] if isinstance(data, dict) else data[0]['task_id']
     if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
         raise LayoutError('提交响应中的任务编号无效，请在 APIMart 核对任务记录。')
-    write_receipt(receipt_path, {'request': payload, 'task_id': task_id, 'status': 'submitted'})
-    return task_id
+    receipt = {'request': payload, 'task_id': task_id, 'status': 'submitted'}
+    write_receipt(receipt_path, receipt)
+    return receipt
 
 
 def wait_for_task(task_id, key, timeout):
@@ -116,8 +122,8 @@ def main():
     parser.add_argument('prompt', type=Path, help='布景、排版和定稿文字的 UTF-8 提示词')
     parser.add_argument('--out', type=Path, required=True, help='新 PNG 路径')
     parser.add_argument('--size', default='4:5', help='APIMart 支持的宽高比')
-    parser.add_argument('--resolution', choices=('1k', '2k', '4k'), default='2k')
-    parser.add_argument('--quality', choices=('low', 'medium', 'high'), default='high')
+    parser.add_argument('--resolution', type=str.upper, choices=('1K', '2K', '4K'),
+                        help='APIMart 分辨率（新任务默认 1K）')
     parser.add_argument('--timeout', type=int, default=480, help='轮询等待秒数')
     args = parser.parse_args()
     key = os.environ.get('APIMART_API_KEY', '').strip()
@@ -129,16 +135,20 @@ def main():
     if not prompt or args.timeout < 1:
         parser.error('需要非空提示词和正数等待时间。')
 
-    payload = {'model': MODEL, 'prompt': prompt, 'size': args.size,
-               'resolution': args.resolution, 'quality': args.quality, 'n': 1}
+    payload = {'model': MODEL, 'version': 'flare', 'prompt': prompt, 'size': args.size,
+               'resolution': args.resolution or '1K', 'n': 1}
+    # The previous default was 2k. Match older receipts for polling only.
+    legacy_request = {'model': 'gpt-image-2-official', 'prompt': prompt, 'size': args.size,
+                      'resolution': (args.resolution or '2K').lower(), 'n': 1}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     receipt_path = args.out.with_suffix('.task.json')
     try:
-        task_id = submit_or_resume(receipt_path, payload, key)
+        receipt = submit_or_resume(receipt_path, payload, key, legacy_request=legacy_request)
+        task_id = receipt['task_id']
         print(f'APIMart 任务 {task_id}', flush=True)
         task = wait_for_task(task_id, key, args.timeout)
         status = task['status']
-        receipt = {'request': payload, 'task_id': task_id, 'status': status}
+        receipt['status'] = status
         if status == 'completed':
             receipt['dimensions'] = save_layout(task, args.out)
         write_receipt(receipt_path, receipt)
