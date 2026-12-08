@@ -1,5 +1,5 @@
 ---
-name: ecommerce-template-workflow-builtin
+name: ecommerce-template-workflow-no-apimart
 description: 从真实商品原图制作白底或透明抠图、固定 PSB 主图、多屏商品详情图和拼图。详情图用当前会话的内置图片生成器排版，白底或透明抠图用内置图片编辑并核验。主图套版和拼图在本机处理。
 ---
 

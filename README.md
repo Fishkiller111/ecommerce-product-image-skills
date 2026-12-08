@@ -1,4 +1,4 @@
-> `ecommerce-template-workflow` 的详情图优先使用 APIMart。也可安装 `ecommerce-template-workflow-builtin`，直接用当前会话的内置图片生成器。
+> `ecommerce-template-workflow-apimart` 的详情图优先使用 APIMart。也可安装 `ecommerce-template-workflow-no-apimart`，直接用当前会话的内置图片生成器。
 
 # 商品图处理与模板套版 Agent Skills
 
@@ -6,8 +6,8 @@
 
 | 技能 | 用途 |
 | --- | --- |
-| `ecommerce-template-workflow` | 总领流程：GPT 内置白底/透明抠图，本地主图套版、图文详情图和双商品同平面拼图 |
-| `ecommerce-template-workflow-builtin` | 同一套主图、详情图、白底抠图和拼图流程，详情图和图片编辑直接使用会话内置工具 |
+| `ecommerce-template-workflow-apimart` | 总领流程：GPT 内置白底/透明抠图，本地主图套版、图文详情图和双商品同平面拼图 |
+| `ecommerce-template-workflow-no-apimart` | 同一套主图、详情图、白底抠图和拼图流程，详情图和图片编辑直接使用会话内置工具 |
 | `ai-ecommerce-product-images` | 本地商品抠图、参考图取样调色、精修边缘，输出配套白底与透明 PNG |
 | `apimart-ecommerce-product-cutout` | APIMart 生成式抠图与包装文字核验 |
 | `psb-template-product-swap` | 透明商品素材处理和固定 PSB 母版套版 |
@@ -20,7 +20,7 @@
 npx skills add Fishkiller111/ecommerce-product-image-skills
 ```
 
-按提示选择 `ecommerce-template-workflow` 和 `psb-template-product-swap` 即可使用总领流程；若需要直接点名 `$ai-ecommerce-product-images`，请一并安装该技能。Windows PowerShell 若提示 `npx.ps1` 被执行策略阻止，可改用 `npx.cmd skills add Fishkiller111/ecommerce-product-image-skills`，无需修改执行策略。
+按提示选择 `ecommerce-template-workflow-apimart` 和 `psb-template-product-swap` 即可使用总领流程；若需要直接点名 `$ai-ecommerce-product-images`，请一并安装该技能。Windows PowerShell 若提示 `npx.ps1` 被执行策略阻止，可改用 `npx.cmd skills add Fishkiller111/ecommerce-product-image-skills`，无需修改执行策略。
 
 需要在 Codex 全局安装时，可使用：
 
@@ -28,34 +28,36 @@ npx skills add Fishkiller111/ecommerce-product-image-skills
 npx skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent codex --global --yes
 ```
 
-请先检查同名技能，避免误覆盖。安装后在 Agent 会话中调用 `$ecommerce-template-workflow`，提供真实商品原图并说明所需结果：
+请先检查同名技能，避免误覆盖。安装后在 Agent 会话中调用 `$ecommerce-template-workflow-apimart`，提供真实商品原图并说明所需结果：
 
 - **主图**：使用固定 PSB 母版；例如“主标题买5赠一，底部大字双十二特惠”。
-- **详情图**：提供标题、卖点或构图参考。技能会先用已配置的 APIMart，无法使用时直接用内置图片生成器。两种渠道都生成版面，实拍商品在本机放入。详见[详情图生成渠道](skills/ecommerce-template-workflow/references/image-generation.md#详情图生成渠道)。
+- **详情图**：提供标题、卖点或构图参考。技能会先用已配置的 APIMart，无法使用时直接用内置图片生成器。两种渠道都生成版面，实拍商品在本机放入。详见[详情图生成渠道](skills/ecommerce-template-workflow-apimart/references/image-generation.md#详情图生成渠道)。
 - **拼图**：提供两张真实商品原图；例如“拼图，图一在上、图二在下”。上下关系用同一地面上的前后错位表达，左右排列时底部对齐；两件商品各自保留接触阴影，不做无支撑的上下堆叠。
 
 ### 单独安装纯内置工作流
 
 ```bash
-npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-builtin psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
+npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-no-apimart psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
 ```
 
-Windows PowerShell 使用 `npx.cmd`。需要全局安装时加 `--global`。新会话中调用 `$ecommerce-template-workflow-builtin`。两个工作流有各自的名称，可以同时安装。
+Windows PowerShell 使用 `npx.cmd`。需要全局安装时加 `--global`。新会话中调用 `$ecommerce-template-workflow-no-apimart`。两个工作流有各自的名称，可以同时安装。
 
 ## Codex 快速更新
+
+工作流已更名。原 `ecommerce-template-workflow` 对应 `ecommerce-template-workflow-apimart`，原 `ecommerce-template-workflow-builtin` 对应 `ecommerce-template-workflow-no-apimart`。请在原安装位置安装所需的新名称，并检查旧目录是否有自行修改，再按需移除旧目录。新开会话后使用新名称调用。
 
 **已安装旧版？先确认 GitHub 已发布所需版本，再把对应系统的一行发给 Codex，让它在原先安装 Skill 的项目根目录执行。** 仓库未发布时，GitHub 安装仍是旧版，应使用本次本地更新包。以下命令更新四个技能目录；有手工改动请先备份。
 
 macOS / Linux：
 
 ```bash
-npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
+npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-apimart psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
 ```
 
 Windows PowerShell（用 `npx.cmd`，无需改执行策略）：
 
 ```powershell
-npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
+npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-apimart psb-template-product-swap ai-ecommerce-product-images apimart-ecommerce-product-cutout --agent codex --copy --yes
 ```
 
 - **原来是全局安装**：在同一条命令末尾加 `--global`。否则不要加，以免留下项目级和全局两份。

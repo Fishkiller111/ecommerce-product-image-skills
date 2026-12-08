@@ -1,5 +1,5 @@
 ---
-name: ecommerce-template-workflow
+name: ecommerce-template-workflow-apimart
 description: 从真实商品原图制作白底或透明抠图、固定 PSB 主图、多屏商品详情图和拼图。详情图默认用 APIMart 生成排版，APIMart 未配置或不可用时用当前会话内置图片生成器。白底抠图默认用 GPT 内置编辑并核验。
 ---
 

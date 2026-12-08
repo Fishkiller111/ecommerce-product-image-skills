@@ -40,10 +40,10 @@ jobs:
               Get-ChildItem (Join-Path $cache '_logs') -Filter '*debug-0.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Get-Content -Tail 80
               throw "skills add failed: $code"
             }
-            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow', 'ecommerce-template-workflow-builtin', 'psb-template-product-swap')) {
+            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing skill $name" }
             }
-            foreach ($name in @('ecommerce-template-workflow', 'ecommerce-template-workflow-builtin')) {
+            foreach ($name in @('ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart')) {
               $workflow = Join-Path $target ".agents\skills\$name"
               $protocol = Join-Path $workflow 'references\gpt-cutout.md'
               if (!(Test-Path $protocol) -or !(Test-Path (Join-Path $workflow 'scripts\composite_white.py'))) { throw "Missing GPT cutout support in $name" }
@@ -85,7 +85,7 @@ jobs:
           $localTests = Join-Path $cutout 'tests'
           python -m unittest discover -s $localTests -v
           if ($LASTEXITCODE -ne 0) { throw "Installed local cutout tests failed" }
-          foreach ($name in @('ecommerce-template-workflow', 'ecommerce-template-workflow-builtin')) {
+          foreach ($name in @('ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart')) {
             $workflowTests = Join-Path $target ".agents\skills\$name\tests"
             python -m unittest discover -s $workflowTests -p 'test_composite_white.py' -v
             if ($LASTEXITCODE -ne 0) { throw "Installed GPT compositing tests failed for $name" }
@@ -112,7 +112,7 @@ jobs:
           try {
             npx --yes skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent codex --copy --yes
             if ($LASTEXITCODE -ne 0) { throw "Public npx installation failed: $LASTEXITCODE" }
-            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow', 'ecommerce-template-workflow-builtin', 'psb-template-product-swap')) {
+            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing public skill $name" }
             }
             $installed = Join-Path $target '.agents\skills\psb-template-product-swap'
@@ -130,12 +130,12 @@ jobs:
           New-Item -ItemType Directory -Force $target | Out-Null
           Push-Location $target
           try {
-            npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
+            npx.cmd --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ecommerce-template-workflow-apimart psb-template-product-swap ai-ecommerce-product-images --agent codex --copy --yes
             if ($LASTEXITCODE -ne 0) { throw "npx.cmd installation failed: $LASTEXITCODE" }
-            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow', 'psb-template-product-swap')) {
+            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow-apimart', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing fallback skill $name" }
             }
-            $protocol = Join-Path $target '.agents\skills\ecommerce-template-workflow\references\gpt-cutout.md'
+            $protocol = Join-Path $target '.agents\skills\ecommerce-template-workflow-apimart\references\gpt-cutout.md'
             if (!(Test-Path $protocol) -or -not (Select-String -Path $protocol -SimpleMatch 'v2026-12-02-gpt-cutout-2' -Quiet)) { throw "Public install has wrong workflow GPT cutout version" }
             $cutout = Join-Path $target '.agents\skills\ai-ecommerce-product-images'
             foreach ($path in @('scripts\local_product.py', 'scripts\finish_recipe.py', 'references\reference-finishing.md')) {

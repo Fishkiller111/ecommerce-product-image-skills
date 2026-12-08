@@ -29,7 +29,7 @@ description: 无需 Photoshop，按固定抖音 PSB 母版换品、换文案。�
 
 ## 单独白底图与透明图：仅用户明确要求本地处理时
 
-普通白底/透明抠图默认按同级 `ecommerce-template-workflow/references/gpt-cutout.md` 使用 GPT 内置图片编辑；不得因系统不同自动调用此处本地脚本。以下仅在用户明确要求本地处理、不上传或直接指定本脚本时使用。
+普通白底/透明抠图默认按已安装的同级 `ecommerce-template-workflow-apimart/references/gpt-cutout.md` 或 `ecommerce-template-workflow-no-apimart/references/gpt-cutout.md` 使用 GPT 内置图片编辑；不得因系统不同自动调用此处本地脚本。以下仅在用户明确要求本地处理、不上传或直接指定本脚本时使用。
 
 本地白底任务不套 PSB、不重绘包装，先用原片抠图，再调亮商品中间调、保留暗色印字和高光，并做有界锐化；透明图和纯白图分别输出。原始细字无法通过锐化恢复，上架前必须对照原图逐项检查文字、颜色、轮廓和边缘。`--keep-product-look` 可关闭调光锐化。输出目录必须不存在，不覆盖已有文件。
 
