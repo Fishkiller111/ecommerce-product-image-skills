@@ -9,6 +9,7 @@
 | `ecommerce-template-workflow-apimart` | 总领流程：GPT 内置白底/透明抠图，本地主图套版、图文详情图和双商品同平面拼图 |
 | `ecommerce-template-workflow-no-apimart` | 同一套主图、详情图、白底抠图和拼图流程，详情图和图片编辑直接使用会话内置工具 |
 | `ai-ecommerce-product-images` | 本地商品抠图、参考图取样调色、精修边缘，输出配套白底与透明 PNG |
+| `ai-ecommerce-product-images-rembg` | 本地高精度商品抠图：固定使用 `danielgatis/rembg` 的 `birefnet-general` 模型（本地缺失自动下载），配合 ViTMatte/PyMatting 边缘去溢色与批量会话复用，输出配套白底与透明 PNG |
 | `apimart-ecommerce-product-cutout` | APIMart 生成式抠图与包装文字核验 |
 | `psb-template-product-swap` | 透明商品素材处理和固定 PSB 母版套版 |
 
@@ -41,6 +42,14 @@ npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill 
 ```
 
 Windows PowerShell 使用 `npx.cmd`。需要全局安装时加 `--global`。新会话中调用 `$ecommerce-template-workflow-no-apimart`。两个工作流有各自的名称，可以同时安装。
+
+### 单独安装高精度 rembg 本地抠图技能
+
+```bash
+npx --yes skills@1.8.1 add Fishkiller111/ecommerce-product-image-skills --skill ai-ecommerce-product-images-rembg --agent codex --copy --yes
+```
+
+Windows PowerShell 使用 `npx.cmd`；全局安装加 `--global`。安装后在新会话中调用 `$ai-ecommerce-product-images-rembg`。该技能固定使用 `birefnet-general`（约 928 MiB / 973 MB，MIT 开源协议），首次运行若本地未缓存权重会自动下载并校验 MD5 后直接抠图，也可参考 [SKILL.md](skills/ai-ecommerce-product-images-rembg/SKILL.md) 预下载或手动放置权重。
 
 ## Codex 快速更新
 

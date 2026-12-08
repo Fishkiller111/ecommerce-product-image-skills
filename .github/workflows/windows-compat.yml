@@ -40,7 +40,7 @@ jobs:
               Get-ChildItem (Join-Path $cache '_logs') -Filter '*debug-0.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Get-Content -Tail 80
               throw "skills add failed: $code"
             }
-            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
+            foreach ($name in @('ai-ecommerce-product-images', 'ai-ecommerce-product-images-rembg', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing skill $name" }
             }
             foreach ($name in @('ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart')) {
@@ -49,9 +49,11 @@ jobs:
               if (!(Test-Path $protocol) -or !(Test-Path (Join-Path $workflow 'scripts\composite_white.py'))) { throw "Missing GPT cutout support in $name" }
               if (-not (Select-String -Path $protocol -SimpleMatch 'v2026-12-02-gpt-cutout-2' -Quiet)) { throw "Wrong GPT cutout protocol version in $name" }
             }
-            $cutout = Join-Path $target '.agents\skills\ai-ecommerce-product-images'
-            foreach ($path in @('requirements-windows.txt', 'scripts\local_product.py', 'scripts\product_finishing.py', 'scripts\finish_recipe.py', 'references\reference-finishing.md', 'references\windows.md', 'examples\carton-2f251bc.json')) {
-              if (!(Test-Path (Join-Path $cutout $path))) { throw "Missing local cutout file $path" }
+            foreach ($cutoutName in @('ai-ecommerce-product-images', 'ai-ecommerce-product-images-rembg')) {
+              $cutout = Join-Path $target ".agents\skills\$cutoutName"
+              foreach ($path in @('requirements-windows.txt', 'scripts\local_product.py', 'scripts\product_finishing.py', 'scripts\finish_recipe.py', 'references\reference-finishing.md', 'references\windows.md', 'examples\carton-2f251bc.json')) {
+                if (!(Test-Path (Join-Path $cutout $path))) { throw "Missing local cutout file $path in $cutoutName" }
+              }
             }
             $installed = Join-Path $target '.agents\skills\psb-template-product-swap'
             foreach ($path in @('requirements-windows.txt', 'scripts\platform_support.py', 'scripts\cutout_product.py', 'scripts\white_background.py')) {
@@ -77,14 +79,17 @@ jobs:
         run: |
           $target = Join-Path $env:RUNNER_TEMP '技能 安装 test'
           $cutout = Join-Path $target '.agents\skills\ai-ecommerce-product-images'
+          $cutoutRembg = Join-Path $target '.agents\skills\ai-ecommerce-product-images-rembg'
           $env:U2NET_HOME = Join-Path $env:RUNNER_TEMP '商品 模型'
-          python -m pip install -r (Join-Path $cutout 'requirements-windows.txt')
+          python -m pip install -r (Join-Path $cutoutRembg 'requirements-windows.txt')
           if ($LASTEXITCODE -ne 0) { throw "Local cutout dependencies failed to install" }
           python -c "from rembg import new_session; new_session('u2netp', providers=['CPUExecutionProvider'])"
           if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the local CPU model" }
-          $localTests = Join-Path $cutout 'tests'
-          python -m unittest discover -s $localTests -v
-          if ($LASTEXITCODE -ne 0) { throw "Installed local cutout tests failed" }
+          foreach ($dir in @($cutout, $cutoutRembg)) {
+            $localTests = Join-Path $dir 'tests'
+            python -m unittest discover -s $localTests -v
+            if ($LASTEXITCODE -ne 0) { throw "Installed local cutout tests failed for $dir" }
+          }
           foreach ($name in @('ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart')) {
             $workflowTests = Join-Path $target ".agents\skills\$name\tests"
             python -m unittest discover -s $workflowTests -p 'test_composite_white.py' -v
@@ -112,7 +117,7 @@ jobs:
           try {
             npx --yes skills add Fishkiller111/ecommerce-product-image-skills --skill '*' --agent codex --copy --yes
             if ($LASTEXITCODE -ne 0) { throw "Public npx installation failed: $LASTEXITCODE" }
-            foreach ($name in @('ai-ecommerce-product-images', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
+            foreach ($name in @('ai-ecommerce-product-images', 'ai-ecommerce-product-images-rembg', 'ecommerce-template-workflow-apimart', 'ecommerce-template-workflow-no-apimart', 'psb-template-product-swap')) {
               if (!(Test-Path (Join-Path $target ".agents\skills\$name\SKILL.md"))) { throw "Missing public skill $name" }
             }
             $installed = Join-Path $target '.agents\skills\psb-template-product-swap'
