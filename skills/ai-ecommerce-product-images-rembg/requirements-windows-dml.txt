@@ -1,0 +1,9 @@
+# Windows x64, Python 3.12 + DirectML GPU acceleration (AMD Radeon / Intel Arc / DirectX 12 GPUs).
+# IMPORTANT: Never install alongside CPU `onnxruntime` or `onnxruntime-gpu`. If switching, run first:
+#   python -m pip uninstall -y onnxruntime onnxruntime-gpu
+Pillow>=12.3,<14
+numpy>=2.3,<3
+scipy>=1.16.3,<2
+opencv-python-headless>=4.12,<5
+rembg>=2.0.89
+onnxruntime-directml>=1.20

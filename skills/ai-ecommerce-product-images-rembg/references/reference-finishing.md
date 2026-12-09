@@ -2,7 +2,7 @@
 
 ## 选择底稿
 
-- 默认优先使用原图 alpha 或指纹匹配的配方。普通图固定使用本地 `rembg` 的 `birefnet-general` 模型（1024×1024 高精度分割，MIT 开源商用友好）；本地缺少权重时默认自动下载并校验 MD5 后执行抠图（纯离线严禁下载可传 `--no-download-models`）。`--device auto` 自动利用 CUDA/ROCm/DirectML GPU，批量传目录或多文件时会复用 ONNX 会话。安装与模型下载方法见 [PowerShell 操作](windows.md)。
+- 默认优先使用原图 alpha 或指纹匹配的配方。普通图固定使用本地 `rembg` 的 `birefnet-general` 模型（1024×1024 高精度分割，MIT 开源商用友好）；本地缺少权重时默认自动下载并校验 MD5 后执行抠图（纯离线严禁下载可传 `--no-download-models`）。**有 GPU 的客户机先运行 `--check-gpu` 确认 `gpu_ready: true`，再使用 `--device gpu`（强制启用 CUDA / ROCm / DirectML，阻止静默退回 CPU）**；`--device auto` 会自动优先使用 CUDA/ROCm/DirectML 并在检测到本机 GPU 却落回 CPU 时输出警告；批量传目录或多文件时会复用 ONNX 会话，`review.json` 的 `rembg.acceleration` 与 `rembg.active_provider` 会记录实际推理设备。安装与模型下载方法见 [PowerShell 操作](windows.md)。
 - 色差明显、背景简单时可比较 `--backend grabcut --rect X Y WIDTH HEIGHT`。矩形用校正 EXIF 方向后的原图像素，须包住完整商品并留一点背景。检查桌面是否一起被选。
 - 默认居中等比、主体最长边约占方图的 96%，放大最多 2 倍。亮度与色彩校正默认开启，`--strength` 默认 1，可按实际观感在 0 至 1.5 内调整。仅在用户要求保留曝光和原色时使用 0。锐化用 `--sharpness` 单独控制。
 - `review.json` 记录 `color_space`、`tone` 和 `edge`。默认按主体高光限制整体提亮，并独立估计白色包材和有色印刷的余量。报告记录 `white_material_gain`、`colored_material_gain` 和 `vibrance`。近中性材质的偏色在样本足够且一致时会做适度校正，明显偏色按原照做中性取样。带 ICC 的照片先转换到 sRGB。
@@ -16,7 +16,7 @@
 
 ## 精修轮廓
 
-现代软边模型（`birefnet-*`、`bria-rmbg`、`ben3`、`isnet-*`）与 `--vitmatte` / `--alpha-matting` 在默认 `--edge-mode auto` 下会保留 1024×1024 原生亚像素 alpha，并通过 PyMatting `estimate_foreground_ml` 自动去背景色边（`edge.decontaminate_method=pymatting-ml`）。粗蒙版模型（`u2net`、`u2netp`、`silueta`、`macOS Vision`）则默认走 `edge.mode=guided`，由 OpenCV 沿原照平滑台阶、修正边线并做管盖检查。硬盒或软管使用现代模型后若仍需沿原照强贴边或触发管盖补回，可显式加 `--edge-mode guided`；若要强制保留灰度过渡，可用 `--edge-mode preserve`（需要去溢色时可加 `--decontaminate`）。若报告 `opencv-unavailable`，安装 `opencv-python-headless` 后重跑可启用引导修边。
+现代软边模型（`birefnet-*`、`bria-rmbg`、`ben3`、`isnet-*`）与 `--vitmatte` / `--alpha-matting` 在默认 `--edge-mode auto` 下会保留 1024×1024 原生亚像素 alpha，并通过 PyMatting `estimate_foreground_ml` 自动去背景色边（`edge.decontaminate_method=pymatting-ml`）。若输入图外围为纯白底（二次白底图），脚本还会自动检测浅色包材外沿的“外白→窄中性暗灰沟槽→内亮实体”残边与外凸暗灰残影，仅在检出段落沿内法线局部内收并做窄带前景补色（记录在 `review.json` 的 `edge.white_bg_dark_fringe`，可用 `--no-white-fringe-trim` 关闭）。粗蒙版模型（`u2net`、`u2netp`、`silueta`、`macOS Vision`）则默认走 `edge.mode=guided`，由 OpenCV 沿原照平滑台阶、修正边线并做管盖检查。硬盒或软管使用现代模型后若仍需沿原照强贴边或触发管盖补回，可显式加 `--edge-mode guided`；若要强制保留灰度过渡，可用 `--edge-mode preserve`（需要去溢色时可加 `--decontaminate`）。若报告 `opencv-unavailable`，安装 `opencv-python-headless` 后重跑可启用引导修边。
 
 软管会沿长轴检查两端。有可辨的两侧连续边和实体底沿时，才尝试补回渐窄主体端部的管盖。`edge.cap_check=recovered-from-edge-evidence` 时核对新增区域和实体底沿。`check-tapered-end` 时对照原照确认端部是否完整。反光或桌面纹路干扰时，可用 `--no-cap-recovery` 单独关闭补全，再根据需要用人工灰度蒙版。
 
@@ -29,7 +29,7 @@
 
 - **构图。** 先确定完整轮廓，扶正后按实际主体范围等比缩放居中。横盒以宽度为准，软管和竖瓶以高度为准。两端各留约 2% 的安全边，短边留白随实际纵横比变化。尺寸较小导致触及插值上限时，按 `framing.actual_fill` 如实说明。可用 `--size`、`--fill` 和 `--upscale-limit` 调整。
 - **扶正。** 默认从不透明主体的中段轮廓判断轻微倾斜，仅在横放或竖放方向附近做整图旋转。保留可见侧面、纵横比和阅读方向。原尺寸图保留原照方向，方形白底和透明图共享校正后的商品。刻意斜放的图用 `--keep-tilt`。确认需要纠正但自动结果不足时，由 Agent 按盒身长边或瓶身中轴确定角度再用 `--rotate`，逆时针为正。
-- **清污。** 本地自动处理均匀浅色包材中的孤立细小暗点。发现明确脏点时，Agent 在原照上用 `--stain-point X Y RADIUS` 定位，可多次传入。坐标以 EXIF 校正后的原图为准，半径用于搜索，修补只覆盖识别出的污点。光滑色面拟合周边颜色过渡，带纹理的区域沿有连续证据的方向取样。对照 `retouch.regions` 和 `pixels_changed` 核对实际修补。找不到明确污点或找不到连续材质时保留源像素，查看 `unmatched_points` 和 `unrepaired_regions`。用 `--keep-stains` 关闭自动清污、只处理明确定位的点。
+- **清污。** 本地自动处理三类可确认的孤立黑点与脏污：（1）均匀浅色包材中的细小暗点；（2）浅色螺纹瓶盖/管盖上的孤立深色灰尘（沿螺纹方向插值保纹）；（3）均匀纯色彩带/色块上的孤立高反差黑点污迹（通过周边同色带隔离校验避开印字与字腔）。**Agent 在验收前须逐段放大商品本体检查**：若仍有漏掉的明确黑点、脏污或浅色擦痕/污痕，必须主动在 EXIF 校正后的原图上定位并用 `--stain-point X Y RADIUS` 清理（支持暗点与浅色污痕，可多次传入；坐标为原图像素，搜索半径不等于修补范围）。光滑色面拟合周边颜色过渡，带纹理的区域沿有连续证据的方向取样。对照 `retouch.regions` 和 `pixels_changed` 核对实际修补。找不到明确污点或找不到连续材质时保留源像素，查看 `unmatched_points` 和 `unrepaired_regions`。用 `--keep-stains` 关闭自动清污、只处理明确定位的点。
 - **复核。** 放大对比原尺寸处理前后的局部，重点检查色带边界、盖纹、接缝和印字。批注截图只用于定污点位置。只有截图时，在圈注未覆盖的区域做局部验证，保留遮住产品的标注像素。交付干净白底图需要对应的无标注原照。
 
 ## 成品验收

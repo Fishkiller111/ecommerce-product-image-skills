@@ -5,15 +5,15 @@ import numpy as np
 from PIL import Image
 
 
-def confirmed_mask(darkness, radius, cv2):
+def confirmed_mask(signal, radius, cv2):
     """Use the click to select a spot. The search circle is never the repair mask."""
     y, x = np.ogrid[-radius:radius+1, -radius:radius+1]
     circle = x*x + y*y <= radius*radius
-    peak = darkness[circle & (x*x + y*y <= min(radius, 3)**2)].max()
+    peak = signal[circle & (x*x + y*y <= min(radius, 3)**2)].max()
     if peak < 16:
         return None
     for threshold in dict.fromkeys((max(10, min(14, int(peak) // 5)), max(16, int(peak) // 2))):
-        _, labels = cv2.connectedComponents((circle & (darkness >= threshold)).astype(np.uint8), connectivity=8)
+        _, labels = cv2.connectedComponents((circle & (signal >= threshold)).astype(np.uint8), connectivity=8)
         rows, cols = np.nonzero(labels)
         if not len(rows):
             continue
@@ -27,6 +27,22 @@ def confirmed_mask(darkness, radius, cv2):
     return None
 
 
+def _confirmed_color_deviation(lab_patch, radius, cv2):
+    """Fallback anomaly signal for light scuffs or larger stains at a confirmed point."""
+    y, x = np.ogrid[-radius:radius+1, -radius:radius+1]
+    dist2 = x*x + y*y
+    ring = (dist2 >= max(4, (radius * .72)**2)) & (dist2 <= radius*radius)
+    if np.count_nonzero(ring) < 12:
+        return None
+    ring_lab = lab_patch[ring].astype(np.float32)
+    lo, mid, hi = np.percentile(ring_lab, (10, 50, 90), axis=0)
+    # Require a reasonably consistent surrounding collar so color corners stay untouched.
+    if (hi - lo).max() > 32:
+        return None
+    delta = np.linalg.norm(lab_patch.astype(np.float32) - mid, axis=2)
+    return confirmed_mask(delta, radius, cv2)
+
+
 def flat_patch(rgb, lab, spot, donors):
     """Keep gentle color gradients on smooth print without copying row noise."""
     if donors.sum() < 12:
@@ -34,16 +50,16 @@ def flat_patch(rgb, lab, spot, donors):
     yy, xx = np.indices(spot.shape)
     design = np.stack((xx, yy, np.ones_like(xx)), axis=-1)
     samples, material = design[donors], lab[donors]
+    chromatic = np.max(np.abs(np.median(material[:, 1:], axis=0)-128)) > 17
     fit = np.linalg.lstsq(samples, material, rcond=None)[0]
     error = np.abs(material - samples @ fit)
-    consistent = (error <= (7, 5, 5)).all(axis=1)
-    if consistent.sum() < .9 * len(samples):
+    consistent = (error <= ((9, 6, 6) if chromatic else (7, 5, 5))).all(axis=1)
+    if consistent.sum() < (.80 if chromatic else .90) * len(samples):
         return None
     samples, material = samples[consistent], material[consistent]
     # Neutral cap stock often has narrow ribs. Use directional sampling
     # unless the measured surface is almost perfectly flat.
-    chromatic = np.max(np.abs(np.median(material[:, 1:], axis=0)-128)) > 17
-    limits = (4.5, 2.5, 2.5) if chromatic else (1.25, 1.25, 1.25)
+    limits = (6.5, 3.5, 3.5) if chromatic else (1.25, 1.25, 1.25)
     fit = np.linalg.lstsq(samples, material, rcond=None)[0]
     error = np.abs(material - samples @ fit)
     if np.any(np.percentile(error, 90, axis=0) > limits):
@@ -92,6 +108,20 @@ def texture_patch(rgb, lab, spot, donors):
     return patch.swapaxes(0, 1) if vertical else patch
 
 
+def _expand_feathered_spot(spot, drop_patch, cv2, *, threshold=10, edge_threshold=6):
+    """Include immediate feathered halo pixels around a detected dark smudge."""
+    outer = cv2.dilate(spot.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    halo = outer & (drop_patch >= threshold)
+    if np.any(halo & ~spot):
+        _, labels = cv2.connectedComponents((spot | halo).astype(np.uint8), connectivity=8)
+        keep = set(np.unique(labels[spot])) - {0}
+        spot = np.isin(labels, list(keep))
+    rim = cv2.dilate(spot.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~spot
+    if edge_threshold is not None and np.any(rim & (drop_patch >= edge_threshold)):
+        spot = spot | (rim & (drop_patch >= edge_threshold))
+    return spot
+
+
 def clean_surface(image, points=(), *, automatic=True):
     """Retouch selected pixels only. Coordinates are relative to the subject crop."""
     if not automatic and not points:
@@ -108,15 +138,18 @@ def clean_surface(image, points=(), *, automatic=True):
     opaque = rgba[:, :, 3] >= 250
     short_side = min(image.size)
     span = max(3, min(14, round(short_side * .045)))
+    max_spot = max(span, min(26, round(short_side * .08)))
     interior = cv2.erode(opaque.astype(np.uint8), np.ones((5, 5), np.uint8),
                          borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
     repair = np.zeros(opaque.shape, dtype=np.uint8)
     if (automatic and short_side >= 32) or points:
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+        lab16 = lab.astype(np.int16)
         light = lab[:, :, 0]
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (span * 2 + 1, span * 2 + 1))
         darkness = cv2.morphologyEx(light, cv2.MORPH_BLACKHAT, kernel)
     if automatic and short_side >= 32:
+        # Track A: subtle isolated spots on quiet, smooth near-neutral stock.
         candidates = (darkness >= 16) & interior
         _, labels, boxes, _ = cv2.connectedComponentsWithStats(candidates.astype(np.uint8), connectivity=8)
         for label, (x, y, w, h, area) in enumerate(boxes[1:], 1):
@@ -135,18 +168,103 @@ def clean_surface(image, points=(), *, automatic=True):
                 continue
             material = lab[region][ring]
             lo, mid, hi = np.percentile(material, (10, 50, 90), axis=0)
-            # Automatic edits stay on quiet, near-neutral stock. Colored print
-            # and uncertain marks can only be cleaned at a confirmed point.
             if mid[0] >= 145 and np.max(np.abs(mid[1:]-128)) <= 17 and (hi-lo).max() <= 19:
+                spot = _expand_feathered_spot(spot, darkness[region], cv2)
                 repair[region][spot] = 255
 
+        # Track B & C: clear isolated dark dust specks on ribbed light caps
+        # and isolated dark/black smudges on uniform colored bands/panels.
+        strong = (darkness >= 22) & interior
+        _, s_labels, s_boxes, _ = cv2.connectedComponentsWithStats(strong.astype(np.uint8), connectivity=8)
+        for label, (x, y, w, h, area) in enumerate(s_boxes[1:], 1):
+            if not (2 <= area <= max_spot * max_spot * .6 and max(w, h) <= max_spot
+                    and max(w, h) <= 2.5 * min(w, h)):
+                continue
+            pad = max(6, min(14, round(max(w, h) * .5) + 4))
+            if x < pad or y < pad or x+w+pad > image.width or y+h+pad > image.height:
+                continue
+            region = np.s_[y-pad:y+h+pad, x-pad:x+w+pad]
+            spot = s_labels[region] == label
+            if np.any(repair[region][spot]):
+                continue
+            peak = int(darkness[region][spot].max())
+            if peak < 40 or not interior[region].all():
+                continue
+            dil_in = cv2.dilate(spot.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            dil_out = cv2.dilate(spot.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+            collar = dil_out & ~dil_in
+            if int(darkness[region][collar].max()) >= 30:
+                continue
+            mat = lab[region][collar]
+            lo, mid, hi = np.percentile(mat, (10, 50, 90), axis=0)
+            spread = hi - lo
+            if not (spread[0] <= 22 and spread[1] <= 8 and spread[2] <= 8):
+                continue
+
+            collar_chroma = float(np.max(np.abs(mid[1:] - 128)))
+            wpad = max(16, max(w, h) + 6)
+            wy0, wy1 = max(0, y - wpad), min(image.height, y + h + wpad)
+            wx0, wx1 = max(0, x - wpad), min(image.width, x + w + wpad)
+            w_lab = lab16[wy0:wy1, wx0:wx1]
+            w_int = interior[wy0:wy1, wx0:wx1]
+            w_diff_ab = np.max(np.abs(w_lab[:, :, 1:] - mid[1:]), axis=2)
+            w_diff_l = np.abs(w_lab[:, :, 0] - mid[0])
+
+            matched = False
+            if collar_chroma <= 17 and mid[0] >= 145 and max(w, h) <= span:
+                # Track B: ribbed/textured neutral light stock (protecting text counters & barcodes).
+                same_material = float(np.mean((w_diff_ab <= 12) & (w_diff_l <= 38) & w_int))
+                other_strong_dark = np.any(
+                    (darkness[wy0:wy1, wx0:wx1] >= 45) & (s_labels[wy0:wy1, wx0:wx1] != label)
+                )
+                if same_material >= .80 and not other_strong_dark:
+                    matched = True
+            elif collar_chroma > 17 and mid[0] >= 90 and peak >= 65:
+                # Track C: isolated dark/black blotch on a uniform chromatic stripe/panel.
+                fill_ratio = area / float(w * h)
+                spot_vals = lab16[region][spot]
+                spot_mid = np.median(spot_vals, axis=0)
+                spot_chroma = float(np.max(np.abs(spot_mid[1:] - 128)))
+                true_drop = float(mid[0] - spot_vals[:, 0].min())
+                if (max(w, h) <= 2.0 * min(w, h) and fill_ratio >= .42
+                        and spread[0] <= 20 and true_drop >= 65
+                        and spot_chroma < collar_chroma * .72):
+                    same_band = (w_diff_ab <= 14) & (w_diff_l <= 35) & w_int
+                    other_dark = ((mid[0] - w_lab[:, :, 0]) >= 40) & (s_labels[wy0:wy1, wx0:wx1] != label) & w_int
+                    w_spot = np.zeros_like(other_dark)
+                    w_spot[y-wy0:y+h-wy0, x-wx0:x+w-wx0] = (s_labels[y:y+h, x:x+w] == label)
+                    other_dark &= ~cv2.dilate(w_spot.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+                    n_cc, cc_lbl = cv2.connectedComponents(other_dark.astype(np.uint8), connectivity=8)
+                    peer_dark = False
+                    for cid in range(1, n_cc):
+                        cm = cc_lbl == cid
+                        c_ring = cv2.dilate(cm.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & ~cm
+                        if c_ring.any() and float(np.mean(same_band[c_ring])) >= .60:
+                            peer_dark = True
+                            break
+                    if not peer_dark:
+                        matched = True
+                        local_drop = np.clip(mid[0] - lab16[region][:, :, 0], 0, 255)
+                        spot = _expand_feathered_spot(spot, local_drop, cv2)
+                        if interior[region][spot].all():
+                            repair[region][spot] = 255
+                        continue
+
+            if matched:
+                spot = _expand_feathered_spot(spot, darkness[region], cv2)
+                if interior[region][spot].all():
+                    repair[region][spot] = 255
+
     unmatched = []
+    max_radius = max(3, min(36, round(short_side * .15)))
     for x, y, radius in points:
-        if not (1 <= radius <= max(3, min(24, round(short_side * .12)))
+        if not (1 <= radius <= max_radius
                 and radius < x < image.width-radius-1 and radius < y < image.height-radius-1):
             raise ValueError('污点坐标或半径超出实拍允许范围')
         region = np.s_[y-radius:y+radius+1, x-radius:x+radius+1]
         spot = confirmed_mask(darkness[region], radius, cv2)
+        if spot is None:
+            spot = _confirmed_color_deviation(lab[region], radius, cv2)
         if spot is None or not interior[region][spot].all():
             unmatched.append([x, y, radius])
             continue
@@ -158,13 +276,27 @@ def clean_surface(image, points=(), *, automatic=True):
         donors = interior & (repair == 0)
         for label, (x, y, w, h, _) in enumerate(boxes[1:], 1):
             rect = [int(x), int(y), int(x+w), int(y+h)]
-            region = np.s_[max(0,y-2):y+h+2, max(0,x-2):x+w+2]
+            margin = max(2, min(6, round(max(w, h) * .20) + 1))
+            region = np.s_[max(0, y-margin):min(image.height, y+h+margin),
+                           max(0, x-margin):min(image.width, x+w+margin)]
             spot = components[region] == label
             colors = rgb[region]
-            material = lab[region].astype(np.int16)
-            patched = flat_patch(colors, material, spot, donors[region])
+            material = lab16[region]
+            local_donors = donors[region]
+            # Prefer a clean outer collar around larger spots so JPEG ringing on the
+            # immediate 1px rim and neighboring stripes at box corners do not bleed in.
+            outer_collar = (
+                local_donors
+                & cv2.dilate(spot.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+                & ~cv2.dilate(spot.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            ) if np.count_nonzero(spot) >= 60 else (
+                local_donors & cv2.dilate(spot.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+            )
+            patched = flat_patch(colors, material, spot, outer_collar if outer_collar.sum() >= 12 else local_donors)
+            if patched is None and outer_collar.sum() != local_donors.sum():
+                patched = flat_patch(colors, material, spot, local_donors)
             if patched is None:
-                patched = texture_patch(colors, material, spot, donors[region])
+                patched = texture_patch(colors, material, spot, local_donors)
             if patched is None:
                 unrepaired.append(rect)
                 continue

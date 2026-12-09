@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Local product extraction and non-generative, color-managed-looking tone adjustments."""
 import argparse
+import ctypes
 import hashlib
+import importlib.metadata
 import inspect
 import io
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import shutil
+import site
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +22,9 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageCms, ImageEnhance, ImageFilter, ImageOps
-from product_edges import refine_product_mask
+from product_edges import (
+    recover_retracted_edge_rgb, refine_product_mask, trim_white_bg_dark_fringe,
+)
 from product_finishing import alignment_angle, clean_surface, fit_canvas
 from finish_recipe import (
     antialias_opaque_mask, decontaminate_opaque_edge, decontaminate_soft_edge,
@@ -39,6 +46,66 @@ VITMATTE_VARIANTS = (
     'base-composition-1k',
 )
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff'}
+DISCRETE_GPU_PROVIDERS = ('CUDAExecutionProvider', 'ROCMExecutionProvider', 'DmlExecutionProvider')
+GPU_PROVIDERS = (*DISCRETE_GPU_PROVIDERS, 'CoreMLExecutionProvider')
+ORT_DISTRIBUTION_NAMES = (
+    'onnxruntime',
+    'onnxruntime-gpu',
+    'onnxruntime-directml',
+    'onnxruntime-rocm',
+    'onnxruntime-openvino',
+)
+_VIRTUAL_GPU_KEYWORDS = (
+    'microsoft basic display', 'microsoft remote display', '基本显示适配器', '远程显示',
+    'virtual', 'vmware', 'parallels', 'citrix', 'hyper-v', 'rdp', 'oray', 'todesk',
+    'sunlogin', 'spacedesk', 'parsec',
+)
+MIN_CUDA12_WINDOWS_DRIVER = (527, 41)
+MIN_DIRECTML_WINDOWS_BUILD = 18362  # Windows 10 1903+
+_ORT_GPU_PRELOADED = False
+_DLL_DIR_HANDLES = []
+
+
+def _safe_stderr(message):
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stderr, 'encoding', None) or 'utf-8'
+        safe = message.encode(enc, errors='replace').decode(enc, errors='replace')
+        print(safe, file=sys.stderr, flush=True)
+
+
+def _parse_driver_version(text):
+    parts = []
+    for token in (text or '').strip().split('.'):
+        digits = ''.join(ch for ch in token if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) == 2:
+            break
+    if not parts:
+        return None
+    return (parts[0], parts[1] if len(parts) > 1 else 0)
+
+
+def _windows_build_number():
+    if sys.platform != 'win32' or not hasattr(sys, 'getwindowsversion'):
+        return None
+    try:
+        return int(sys.getwindowsversion().build)
+    except Exception:
+        return None
+
+
+def _windows_vc_runtime_present():
+    if sys.platform != 'win32':
+        return None
+    try:
+        ctypes.WinDLL('vcruntime140_1.dll')
+        return True
+    except OSError:
+        return False
 
 
 def source_rgba(path):
@@ -94,7 +161,418 @@ def vitmatte_model_path(variant):
     return cache/'models'/'vitmatte'/fname
 
 
+def _is_virtual_gpu_name(name):
+    lowered = (name or '').strip().lower()
+    if not lowered:
+        return True
+    return any(keyword in lowered for keyword in _VIRTUAL_GPU_KEYWORDS)
+
+
+def _find_nvidia_smi():
+    found = shutil.which('nvidia-smi')
+    if found:
+        return found
+    if sys.platform == 'win32':
+        candidates = (
+            Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'nvidia-smi.exe',
+            Path(r'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe'),
+        )
+        for path in candidates:
+            if path.is_file():
+                return str(path)
+    return None
+
+
+def detect_system_gpus():
+    """Detect physical GPU hardware (NVIDIA/AMD/Intel) without third-party packages."""
+    gpus = []
+    subproc_kw = {'capture_output': True, 'encoding': 'utf-8', 'errors': 'replace', 'check': False}
+    if sys.platform == 'win32':
+        subproc_kw['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+    nvsmi = _find_nvidia_smi()
+    if nvsmi:
+        try:
+            proc = subprocess.run(
+                [nvsmi, '--query-gpu=name,driver_version,memory.total', '--format=csv,noheader'],
+                timeout=5, **subproc_kw,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = [p.strip() for p in line.split(',')]
+                    if parts and parts[0]:
+                        driver = parts[1] if len(parts) > 1 else ''
+                        parsed_driver = _parse_driver_version(driver)
+                        old_for_cuda12 = (
+                            sys.platform == 'win32'
+                            and parsed_driver is not None
+                            and parsed_driver < MIN_CUDA12_WINDOWS_DRIVER
+                        )
+                        gpu = {
+                            'vendor': 'nvidia',
+                            'name': parts[0],
+                            'driver': driver,
+                            'memory': parts[2] if len(parts) > 2 else '',
+                            'recommended_device': 'dml' if old_for_cuda12 else 'cuda',
+                        }
+                        if old_for_cuda12:
+                            gpu['driver_too_old_for_cuda12'] = True
+                        gpus.append(gpu)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not gpus and sys.platform == 'win32':
+        try:
+            ps_script = (
+                '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+                "Get-CimInstance Win32_VideoController | ForEach-Object { ($_.Name) + '|' + ($_.AdapterCompatibility) }"
+            )
+            proc = subprocess.run(
+                [
+                    'powershell', '-NoLogo', '-NonInteractive', '-NoProfile',
+                    '-ExecutionPolicy', 'Bypass', '-Command', ps_script,
+                ],
+                timeout=8, **subproc_kw,
+            )
+            if proc.returncode == 0:
+                seen = set()
+                for line in proc.stdout.splitlines():
+                    if '|' not in line:
+                        continue
+                    name, compat = (part.strip() for part in line.split('|', 1))
+                    if _is_virtual_gpu_name(name) or name in seen:
+                        continue
+                    seen.add(name)
+                    low = f'{name} {compat}'.lower()
+                    if 'nvidia' in low:
+                        vendor, rec = 'nvidia', 'cuda'
+                    elif 'amd' in low or 'radeon' in low or 'ati ' in low:
+                        vendor, rec = 'amd', 'dml'
+                    elif 'intel' in low:
+                        vendor, rec = 'intel', 'dml'
+                    else:
+                        vendor, rec = 'unknown', 'dml'
+                    gpus.append({
+                        'vendor': vendor,
+                        'name': name,
+                        'driver': '',
+                        'memory': '',
+                        'recommended_device': rec,
+                    })
+                vendor_rank = {'nvidia': 0, 'amd': 1, 'intel': 2, 'unknown': 3}
+                gpus.sort(key=lambda g: vendor_rank.get(g['vendor'], 3))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not gpus and sys.platform.startswith('linux'):
+        if shutil.which('rocm-smi') or Path('/dev/kfd').exists():
+            gpus.append({
+                'vendor': 'amd',
+                'name': 'AMD ROCm GPU',
+                'driver': '',
+                'memory': '',
+                'recommended_device': 'rocm',
+            })
+
+    if not gpus and sys.platform == 'darwin' and platform.machine() == 'arm64':
+        gpus.append({
+            'vendor': 'apple',
+            'name': 'Apple Silicon GPU',
+            'driver': '',
+            'memory': '',
+            'recommended_device': 'coreml',
+        })
+
+    return gpus
+
+
+def installed_ort_packages():
+    found = {}
+    for pkg in ORT_DISTRIBUTION_NAMES:
+        try:
+            found[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return found
+
+
+def prepare_ort_gpu_runtime():
+    """Register pip-installed CUDA/cuDNN DLL directories and call ort.preload_dlls() if present."""
+    global _ORT_GPU_PRELOADED
+    if _ORT_GPU_PRELOADED:
+        return
+    _ORT_GPU_PRELOADED = True
+
+    if sys.platform == 'win32':
+        roots = []
+        try:
+            roots.extend(site.getsitepackages())
+        except Exception:
+            pass
+        try:
+            user_site = site.getusersitepackages()
+            if user_site:
+                roots.append(user_site)
+        except Exception:
+            pass
+        roots.extend(sys.path)
+
+        dll_dirs = []
+        seen = set()
+        for raw_root in roots:
+            if not raw_root:
+                continue
+            base = Path(raw_root)
+            if not base.is_dir():
+                continue
+            nvidia_root = base / 'nvidia'
+            if nvidia_root.is_dir():
+                for sub in nvidia_root.iterdir():
+                    for rel in ('bin', 'lib'):
+                        candidate = sub / rel
+                        if candidate.is_dir():
+                            resolved = str(candidate.resolve())
+                            if resolved not in seen:
+                                seen.add(resolved)
+                                dll_dirs.append(resolved)
+            for extra_rel in (('torch', 'lib'), ('onnxruntime', 'capi')):
+                extra_dir = base.joinpath(*extra_rel)
+                if extra_dir.is_dir():
+                    resolved = str(extra_dir.resolve())
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        dll_dirs.append(resolved)
+
+        current_path = os.environ.get('PATH', '')
+        path_parts = [p for p in current_path.split(os.pathsep) if p]
+        add_dll_directory = getattr(os, 'add_dll_directory', None)
+        for directory in dll_dirs:
+            if callable(add_dll_directory):
+                try:
+                    _DLL_DIR_HANDLES.append(add_dll_directory(directory))
+                except OSError:
+                    pass
+            if directory not in path_parts:
+                path_parts.insert(0, directory)
+        if dll_dirs:
+            os.environ['PATH'] = os.pathsep.join(path_parts)
+
+    try:
+        import onnxruntime as ort
+        preload = getattr(ort, 'preload_dlls', None)
+        if callable(preload):
+            params = inspect.signature(preload).parameters
+            preload_kw = {}
+            if 'cuda' in params:
+                preload_kw['cuda'] = True
+            if 'cudnn' in params:
+                preload_kw['cudnn'] = True
+            if 'msvc' in params and sys.platform == 'win32':
+                preload_kw['msvc'] = True
+            preload(**preload_kw)
+    except Exception:
+        pass
+
+
+def gpu_setup_hint(gpus=None, ort_packages=None):
+    gpus = detect_system_gpus() if gpus is None else gpus
+    ort_packages = installed_ort_packages() if ort_packages is None else ort_packages
+    skill_dir = Path(__file__).resolve().parents[1]
+    parts = []
+    if _windows_vc_runtime_present() is False:
+        parts.append(
+            '检测到缺少 Windows 10 x64 Visual C++ 2015-2022 运行库（vcruntime140_1.dll），'
+            '请先安装 https://aka.ms/vs/17/release/vc_redist.x64.exe'
+        )
+    if len(ort_packages) > 1:
+        conflict_list = ', '.join(f'{k}=={v}' for k, v in sorted(ort_packages.items()))
+        parts.append(
+            f'检测到多个冲突的 ONNX Runtime 包同时安装（{conflict_list}），必须先卸载冲突包：'
+            f'python -m pip uninstall -y {" ".join(sorted(ort_packages))}'
+        )
+    elif 'onnxruntime' in ort_packages:
+        parts.append('当前仅安装了 CPU 版 onnxruntime，切换 GPU 前请先卸载：python -m pip uninstall -y onnxruntime')
+
+    vendors = {g.get('vendor') for g in gpus}
+    rec_devices = {g.get('recommended_device') for g in gpus}
+    old_cuda_drivers = [g for g in gpus if g.get('driver_too_old_for_cuda12')]
+    if old_cuda_drivers:
+        drv = old_cuda_drivers[0].get('driver', '')
+        parts.append(
+            f'当前 Windows 10 NVIDIA 驱动版本为 {drv}（低于 CUDA 12 最低要求 527.41），'
+            f'建议升级 NVIDIA 驱动后安装 "{skill_dir / "requirements-windows-gpu.txt"}"，'
+            f'或直接改用免升级驱动的 DirectML GPU 加速：python -m pip install -r "{skill_dir / "requirements-windows-dml.txt"}"'
+        )
+    elif 'nvidia' in vendors or 'cuda' in rec_devices:
+        req = skill_dir / 'requirements-windows-gpu.txt'
+        parts.append(
+            f'NVIDIA GPU 推荐安装 CUDA 12 运行时：python -m pip install -r "{req}"'
+            f'（包含 rembg[gpu]>=2.0.89、onnxruntime-gpu>=1.21 与 nvidia-*-cu12，Windows 10 无需手装完整 CUDA Toolkit）；'
+            f'若无法加载 CUDA 也可在 Windows 10 改用 DirectML：python -m pip install -r "{skill_dir / "requirements-windows-dml.txt"}"'
+        )
+    elif sys.platform == 'win32' and ('dml' in rec_devices or gpus):
+        req = skill_dir / 'requirements-windows-dml.txt'
+        parts.append(
+            f'Windows 10 AMD/Intel GPU 请安装 DirectML 加速：python -m pip install -r "{req}"'
+            f'（先卸载 onnxruntime 后安装 rembg>=2.0.89 onnxruntime-directml）'
+        )
+    elif 'rocm' in rec_devices:
+        parts.append('Linux AMD GPU 请先卸载 onnxruntime 后安装：python -m pip install "rembg[rocm]>=2.0.89"')
+    else:
+        parts.append(
+            '如需 NVIDIA GPU 加速，请先卸载 CPU 版 onnxruntime，再安装 rembg[gpu]>=2.0.89、onnxruntime-gpu>=1.21 及 nvidia-*-cu12 运行时；'
+            'Windows 10 非 NVIDIA GPU 或老驱动可改用 onnxruntime-directml。'
+        )
+    return '；'.join(parts)
+
+
+def _pb_varint(value):
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _pb_bytes(field, data):
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _pb_int(field, value):
+    return _pb_varint((field << 3) | 0) + _pb_varint(value)
+
+
+def _tiny_conv_onnx_bytes():
+    """Minimal valid ONNX 1x1 Conv model to verify CUDA/cuDNN/DirectML/ROCm execution."""
+    def _value_info(name, dims):
+        shape = b''.join(_pb_bytes(1, _pb_int(1, d)) for d in dims)
+        tensor_type = _pb_int(1, 1) + _pb_bytes(2, shape)
+        return _pb_bytes(1, name) + _pb_bytes(2, _pb_bytes(1, tensor_type))
+
+    init_w = (
+        b''.join(_pb_int(1, d) for d in (1, 1, 1, 1))
+        + _pb_int(2, 1)
+        + _pb_bytes(8, 'w')
+        + _pb_bytes(9, struct.pack('<f', 1.0))
+    )
+    node = _pb_bytes(1, 'x') + _pb_bytes(1, 'w') + _pb_bytes(2, 'y') + _pb_bytes(4, 'Conv')
+    graph = (
+        _pb_bytes(1, node)
+        + _pb_bytes(2, 'gpu_conv_smoke')
+        + _pb_bytes(5, init_w)
+        + _pb_bytes(11, _value_info('x', (1, 1, 2, 2)))
+        + _pb_bytes(12, _value_info('y', (1, 1, 2, 2)))
+    )
+    return _pb_int(1, 7) + _pb_bytes(7, graph) + _pb_bytes(8, _pb_int(2, 13))
+
+
+def probe_ort_provider(provider):
+    """Instantiate and run a tiny Conv graph to verify a GPU provider truly initializes."""
+    prepare_ort_gpu_runtime()
+    import onnxruntime as ort
+
+    ort.set_default_logger_severity(3)
+    opts = build_ort_session_options(threads=0, providers=[provider])
+    try:
+        sess = ort.InferenceSession(_tiny_conv_onnx_bytes(), sess_options=opts, providers=[provider])
+        active = list(sess.get_providers())
+        if provider not in active:
+            return False, active, f'ONNX Runtime 静默回退到 {", ".join(active)}，未成功加载 {provider}'
+        out = sess.run(None, {'x': np.ones((1, 1, 2, 2), dtype=np.float32)})
+        if not out or out[0].shape != (1, 1, 2, 2):
+            return False, active, f'{provider} 冒烟测试输出异常'
+        return True, active, None
+    except Exception as exc:
+        return False, [], str(exc)
+
+
+def check_gpu_environment():
+    """Return full GPU hardware & ONNX Runtime acceleration readiness diagnostics."""
+    prepare_ort_gpu_runtime()
+    gpus = detect_system_gpus()
+    ort_pkgs = installed_ort_packages()
+    win_build = _windows_build_number()
+    vc_present = _windows_vc_runtime_present()
+    old_drivers = [g for g in gpus if g.get('driver_too_old_for_cuda12')]
+    info = {
+        'platform': sys.platform,
+        'machine': platform.machine(),
+        'windows_build': win_build,
+        'directml_supported_os': (win_build >= MIN_DIRECTML_WINDOWS_BUILD) if win_build is not None else None,
+        'vc_runtime_present': vc_present,
+        'hardware_gpus': gpus,
+        'has_gpu_hardware': bool(gpus),
+        'driver_warning': (
+            f'Windows 10 NVIDIA 驱动 {old_drivers[0].get("driver")} 低于 CUDA 12 最低要求 527.41，建议升级驱动或改用 DirectML（requirements-windows-dml.txt）'
+            if old_drivers else None
+        ),
+        'ort_packages': ort_pkgs,
+        'package_conflict': len(ort_pkgs) > 1,
+        'ort_version': None,
+        'available_providers': [],
+        'verified_gpu_providers': [],
+        'active_provider': None,
+        'recommended_device': 'cpu',
+        'gpu_ready': False,
+        'probe_errors': {},
+        'fix_hint': None,
+    }
+    try:
+        import onnxruntime as ort
+        info['ort_version'] = getattr(ort, '__version__', None)
+        available = list(ort.get_available_providers())
+        info['available_providers'] = available
+    except Exception as exc:
+        info['probe_errors']['import'] = str(exc)
+        info['fix_hint'] = gpu_setup_hint(gpus, ort_pkgs)
+        return info
+
+    candidates = [p for p in DISCRETE_GPU_PROVIDERS if p in available]
+    if sys.platform == 'darwin' and 'CoreMLExecutionProvider' in available:
+        candidates.append('CoreMLExecutionProvider')
+
+    verified = []
+    for provider in candidates:
+        ok, _, err = probe_ort_provider(provider)
+        if ok:
+            verified.append(provider)
+        elif err:
+            info['probe_errors'][provider] = err
+
+    info['verified_gpu_providers'] = verified
+    discrete_verified = [p for p in verified if p in DISCRETE_GPU_PROVIDERS]
+    provider_to_device = {
+        'CUDAExecutionProvider': 'cuda',
+        'ROCMExecutionProvider': 'rocm',
+        'DmlExecutionProvider': 'dml',
+        'CoreMLExecutionProvider': 'coreml',
+    }
+    if discrete_verified:
+        top = discrete_verified[0]
+        info['gpu_ready'] = True
+        info['active_provider'] = top
+        info['recommended_device'] = provider_to_device[top]
+    elif verified and sys.platform == 'darwin':
+        top = verified[0]
+        info['gpu_ready'] = True
+        info['active_provider'] = top
+        info['recommended_device'] = provider_to_device[top]
+    else:
+        info['active_provider'] = 'CPUExecutionProvider' if 'CPUExecutionProvider' in available else None
+        discrete_hw = [g for g in gpus if g.get('recommended_device') in ('cuda', 'dml', 'rocm')]
+        if discrete_hw or info['package_conflict']:
+            info['fix_hint'] = gpu_setup_hint(discrete_hw or gpus, ort_pkgs)
+    return info
+
+
 def select_ort_providers(device='auto'):
+    prepare_ort_gpu_runtime()
     import onnxruntime as ort
 
     ort.set_default_logger_severity(3)
@@ -106,24 +584,41 @@ def select_ort_providers(device='auto'):
         'rocm': ('ROCMExecutionProvider', 'CPUExecutionProvider'),
         'coreml': ('CoreMLExecutionProvider', 'CPUExecutionProvider'),
     }
+    if device == 'gpu':
+        gpu_candidates = [p for p in DISCRETE_GPU_PROVIDERS if p in available]
+        if not gpu_candidates and sys.platform == 'darwin' and 'CoreMLExecutionProvider' in available:
+            gpu_candidates = ['CoreMLExecutionProvider']
+        if not gpu_candidates:
+            hint = gpu_setup_hint()
+            raise RuntimeError(
+                f'已要求 GPU 加速（--device gpu），但当前 ONNX Runtime 无可用 GPU 提供程序'
+                f'（可用：{", ".join(available)}）。{hint}'
+            )
+        return [*gpu_candidates, 'CPUExecutionProvider']
     if device != 'auto':
         wanted = explicit[device]
         if wanted[0] != 'CPUExecutionProvider' and wanted[0] not in available:
-            raise RuntimeError(f'当前 ONNX Runtime 不支持 {wanted[0]}（可用：{", ".join(available)}）')
+            hint = gpu_setup_hint()
+            raise RuntimeError(
+                f'当前 ONNX Runtime 不支持 {wanted[0]}（可用：{", ".join(available)}）。{hint}'
+            )
         return list(wanted)
     # Prefer discrete GPU backends when available. Skip CoreMLExecutionProvider in
     # auto mode because cold graph compilation on macOS adds ~10s+ per CLI run.
-    providers = [p for p in ('CUDAExecutionProvider', 'ROCMExecutionProvider', 'DmlExecutionProvider')
-                 if p in available]
+    providers = [p for p in DISCRETE_GPU_PROVIDERS if p in available]
     providers.append('CPUExecutionProvider')
     return providers
 
 
-def build_ort_session_options(threads=0):
+def build_ort_session_options(threads=0, providers=None):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if providers and 'DmlExecutionProvider' in providers:
+        # DirectML requires sequential execution and disabled mem_pattern for stability.
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     if threads and threads > 0:
         opts.intra_op_num_threads = threads
         opts.inter_op_num_threads = min(2, threads)
@@ -139,7 +634,7 @@ def _rembg_session_classes():
 def _download_rembg_weights(session_type, resolved_name, model_file):
     if model_file.is_file():
         return model_file
-    print(f'[rembg] 本地未找到模型 {resolved_name}，正在自动下载到 {model_file} ...', file=sys.stderr, flush=True)
+    _safe_stderr(f'[rembg] 本地未找到模型 {resolved_name}，正在自动下载到 {model_file} ...')
     model_file.parent.mkdir(parents=True, exist_ok=True)
     try:
         if hasattr(session_type, 'rembg_home'):
@@ -201,7 +696,6 @@ def load_rembg_session(model, *, device='auto', threads=0, download_models=True,
 
     try:
         providers = select_ort_providers(device)
-        sess_opts = build_ort_session_options(threads)
     except Exception as exc:
         raise RuntimeError(f'初始化 ONNX Runtime 失败：{exc}') from exc
 
@@ -210,26 +704,79 @@ def load_rembg_session(model, *, device='auto', threads=0, download_models=True,
     def _create(chosen_providers):
         kw = {'providers': chosen_providers}
         if supports_sess_opts:
-            kw['sess_opts'] = sess_opts
+            kw['sess_opts'] = build_ort_session_options(threads, providers=chosen_providers)
         with patch.object(session_type, 'download_models', return_value=str(model_file.resolve())):
             if not supports_sess_opts and threads and threads > 0:
                 with patch.dict(os.environ, {'OMP_NUM_THREADS': str(threads)}):
                     return new_session(resolved_name, **kw)
             return new_session(resolved_name, **kw)
 
+    fallback_error = None
     try:
         session = _create(providers)
     except Exception as exc:
         if device == 'auto' and providers != ['CPUExecutionProvider']:
+            fallback_error = str(exc)
             try:
                 session = _create(['CPUExecutionProvider'])
             except Exception as cpu_exc:
                 raise RuntimeError(f'加载 rembg 模型 {resolved_name} 失败：{cpu_exc}') from cpu_exc
         else:
-            raise RuntimeError(f'加载 rembg 模型 {resolved_name} 失败。请检查模型 {model_file}，或使用 --mask。{exc}') from exc
+            extra_hint = f' {gpu_setup_hint()}' if device in ('gpu', 'cuda', 'dml', 'rocm') else ''
+            raise RuntimeError(
+                f'加载 rembg 模型 {resolved_name} 失败。请检查模型 {model_file}，或使用 --mask。{exc}{extra_hint}'
+            ) from exc
 
-    actual_providers = session.inner_session.get_providers() if hasattr(session, 'inner_session') else providers
-    entry = (resolved_name, session, actual_providers)
+    actual_providers = list(
+        session.inner_session.get_providers() if hasattr(session, 'inner_session') else providers
+    )
+    active_gpu_providers = [p for p in actual_providers if p in GPU_PROVIDERS]
+
+    if device == 'gpu' and not active_gpu_providers:
+        hint = gpu_setup_hint()
+        raise RuntimeError(
+            f'已要求 GPU 加速（--device gpu），但 ONNX Runtime 实际回退到了 {", ".join(actual_providers)}。'
+            f'常见原因为缺少 CUDA/cuDNN 运行库或存在 CPU/GPU 版 onnxruntime 冲突。{hint}'
+        )
+    if device in ('cuda', 'dml', 'rocm', 'coreml') and providers[0] not in actual_providers:
+        hint = gpu_setup_hint()
+        raise RuntimeError(
+            f'已要求使用 {providers[0]}，但 ONNX Runtime 实际回退到了 {", ".join(actual_providers)}。{hint}'
+        )
+
+    gpu_warning = None
+    detected_gpus = []
+    if active_gpu_providers:
+        _safe_stderr(f'[rembg] GPU 加速已启用：{active_gpu_providers[0]}')
+    elif device == 'auto':
+        detected_gpus = [
+            g for g in detect_system_gpus()
+            if g.get('recommended_device') in ('cuda', 'dml', 'rocm')
+        ]
+        requested_gpu = [p for p in providers if p in GPU_PROVIDERS]
+        if requested_gpu:
+            detail = f'（错误：{fallback_error}）' if fallback_error else '（ONNX Runtime 静默回退到 CPU）'
+            gpu_warning = (
+                f'GPU 提供程序 {", ".join(requested_gpu)} 未能激活{detail}，当前已回退到 CPU。'
+                f'{gpu_setup_hint(detected_gpus or None)}'
+            )
+            _safe_stderr(f'[rembg] 警告：{gpu_warning}')
+        elif detected_gpus:
+            gpu_names = ', '.join(g['name'] for g in detected_gpus)
+            gpu_warning = (
+                f'检测到本机 GPU（{gpu_names}），但当前环境仅启用了 CPUExecutionProvider。'
+                f'{gpu_setup_hint(detected_gpus)}'
+            )
+            _safe_stderr(f'[rembg] 警告：{gpu_warning}')
+
+    runtime_info = {
+        'device_requested': device,
+        'acceleration': 'gpu' if active_gpu_providers else 'cpu',
+        'active_provider': actual_providers[0] if actual_providers else 'unknown',
+        'detected_gpus': [g['name'] for g in detected_gpus] if detected_gpus else [],
+        'gpu_warning': gpu_warning,
+    }
+    entry = (resolved_name, session, actual_providers, runtime_info)
     if session_cache is not None:
         session_cache[cache_key] = entry
     return entry
@@ -262,7 +809,7 @@ def prepare_rembg_models(model, *, vitmatte=False, vitmatte_model='small-distinc
 def rembg_mask(image, model, *, device='auto', threads=0, download_models=True,
                post_process_mask=False, alpha_matting=False, am_fg=240, am_bg=10, am_erode=10,
                vitmatte=False, vitmatte_model='small-distinctions-646', session_cache=None):
-    resolved_name, session, actual_providers = load_rembg_session(
+    resolved_name, session, actual_providers, runtime_info = load_rembg_session(
         model, device=device, threads=threads, download_models=download_models, session_cache=session_cache,
     )
     from rembg import remove
@@ -286,17 +833,25 @@ def rembg_mask(image, model, *, device='auto', threads=0, download_models=True,
         try:
             from rembg.matting import vitmatte_alpha
         except ImportError as exc:
-            raise RuntimeError('ViTMatte 边缘精修需要 rembg>=2.0.80（建议安装 rembg[cpu]>=2.0.89）。') from exc
+            raise RuntimeError('ViTMatte 边缘精修需要 rembg>=2.0.80（建议安装 rembg[gpu]>=2.0.89 或 rembg[cpu]>=2.0.89）。') from exc
         vm_file = vitmatte_model_path(vitmatte_model)
         if not vm_file.is_file() and not download_models:
             raise RuntimeError(
                 f'缺少 ViTMatte 模型 {vm_file}。请去掉 --no-download-models 自动下载，'
                 f'或执行 `python {Path(__file__).name} --prepare-model {resolved_name} --vitmatte` 预下载。'
             )
-        mask = vitmatte_alpha(
-            rgb, mask, variant=vitmatte_model,
-            foreground_threshold=am_fg, background_threshold=am_bg, erode_size=am_erode,
-        ).convert('L')
+        vm_kwargs = {
+            'variant': vitmatte_model,
+            'foreground_threshold': am_fg,
+            'background_threshold': am_bg,
+            'erode_size': am_erode,
+        }
+        vm_params = inspect.signature(vitmatte_alpha).parameters
+        if 'providers' in vm_params:
+            vm_kwargs['providers'] = actual_providers
+        if 'sess_opts' in vm_params:
+            vm_kwargs['sess_opts'] = build_ort_session_options(threads, providers=actual_providers)
+        mask = vitmatte_alpha(rgb, mask, **vm_kwargs).convert('L')
         refined_by = f'vitmatte-{vitmatte_model}'
     elif alpha_matting:
         from rembg.bg import alpha_matting_cutout
@@ -314,12 +869,19 @@ def rembg_mask(image, model, *, device='auto', threads=0, download_models=True,
 
     meta = {
         'model': resolved_name,
+        'device_requested': runtime_info['device_requested'],
+        'acceleration': runtime_info['acceleration'],
+        'active_provider': runtime_info['active_provider'],
         'providers': actual_providers,
         'post_process_mask': bool(post_process_mask),
         'alpha_matting': bool(alpha_matting),
         'vitmatte': refined_by if vitmatte else False,
         'matting_refiner': refined_by,
     }
+    if runtime_info.get('detected_gpus'):
+        meta['detected_gpus'] = runtime_info['detected_gpus']
+    if runtime_info.get('gpu_warning'):
+        meta['gpu_warning'] = runtime_info['gpu_warning']
     return mask, mode, meta
 
 
@@ -662,6 +1224,15 @@ def process_single(source, out, a, *, session_cache=None):
             edge_review = {'contour_refined': False, 'cap_check': 'opencv-unavailable'}
 
     refined = edge_review.get('contour_refined', False)
+    fringe_fix_depth = None
+    white_fringe_review = None
+    if outline is None and mode not in ('source-alpha', 'user-mask') and not getattr(a, 'no_white_fringe_trim', False):
+        try:
+            mask, fringe_fix_depth, white_fringe_review = trim_white_bg_dark_fringe(im, mask)
+        except ImportError:
+            fringe_fix_depth = None
+            white_fringe_review = {'applied': False, 'reason': 'opencv-unavailable'}
+
     opaque_edge = (
         a.edge_mode == 'opaque'
         or (a.edge_mode == 'auto' and mode.startswith('OpenCV GrabCut'))
@@ -727,6 +1298,9 @@ def process_single(source, out, a, *, session_cache=None):
     elif recover_edge:
         enhanced = decontaminate_opaque_edge(enhanced)
         decontaminate_method = 'opaque-2px'
+    if fringe_fix_depth is not None:
+        fringe_crop = fringe_fix_depth[bbox[1]:bbox[3], bbox[0]:bbox[2]]
+        enhanced = recover_retracted_edge_rgb(enhanced, fringe_crop)
 
     tone.update(tone_measurements(raw, enhanced))
     # Preserve the source orientation in the native master. Both square exports share the adjusted layer.
@@ -769,6 +1343,8 @@ def process_single(source, out, a, *, session_cache=None):
         'decontaminate_method': decontaminate_method,
         **edge_review,
     }
+    if white_fringe_review is not None:
+        report['edge']['white_bg_dark_fringe'] = white_fringe_review
     if rembg_meta:
         report['rembg'] = rembg_meta
     if neutral is not None:
@@ -776,11 +1352,17 @@ def process_single(source, out, a, *, session_cache=None):
     if recipe_path:
         report.update(finish_recipe=str(recipe_path.resolve()), decontaminate_px=fringe)
     (out/'review.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-    return {
+    summary = {
         'transparent': str(out/'transparent.png'), 'white': str(out/'white.png'),
         'native': str(out/'native_enhanced_rgba.png'), 'mask': str(out/'mask.png'),
         'review': '待人工复核', 'method': mode, 'tone': tone,
     }
+    if rembg_meta:
+        summary['acceleration'] = rembg_meta.get('acceleration')
+        summary['provider'] = rembg_meta.get('active_provider')
+        if rembg_meta.get('gpu_warning'):
+            summary['gpu_warning'] = rembg_meta['gpu_warning']
+    return summary
 
 
 def main():
@@ -791,8 +1373,10 @@ def main():
                    help='auto 优先保留透明通道，其次使用固定 rembg 模型（birefnet-general，缺少权重时自动下载）')
     p.add_argument('--model', default=DEFAULT_REMBG_MODEL,
                    help='rembg 模型名称；默认固定为 birefnet-general')
-    p.add_argument('--device', choices=['auto', 'cpu', 'cuda', 'dml', 'rocm', 'coreml'], default='auto',
-                   help='ONNX Runtime 推理设备；auto 自动选用 CUDA/ROCm/DirectML 或 CPU')
+    p.add_argument('--device', choices=['auto', 'gpu', 'cpu', 'cuda', 'dml', 'rocm', 'coreml'], default='auto',
+                   help='ONNX Runtime 推理设备；auto 自动选用 CUDA/ROCm/DirectML 或 CPU；gpu 强制要求启用 GPU 加速')
+    p.add_argument('--check-gpu', action='store_true',
+                   help='检测本机 GPU 硬件与 ONNX Runtime GPU 加速可用性（含实际算子冒烟测试）后退出')
     p.add_argument('--threads', type=int, default=0, help='ONNX Runtime CPU 线程数，0 为自动')
     p.add_argument('--download-models', dest='download_models', action='store_true', default=True,
                    help='本地缺少模型时自动下载（默认开启）')
@@ -817,6 +1401,8 @@ def main():
     p.add_argument('--edge-mode', choices=['auto', 'preserve', 'opaque', 'guided'], default='auto',
                    help='auto 对现代软边模型保留高精度透明过渡并去溢色，对粗蒙版用原照修边；guided 显式按原照修边；preserve 保留灰度过渡')
     p.add_argument('--no-cap-recovery', action='store_true', help='关闭软管端部补全，保留原照引导修边')
+    p.add_argument('--no-white-fringe-trim', action='store_true',
+                   help='关闭纯白底二次抠图的暗灰残边自动检测与局部法向内收')
     p.add_argument('--contract', type=int, default=0, help='蒙版向内收缩像素；默认 0，防止缺边')
     p.add_argument('--feather', type=float, default=0, help='蒙版羽化半径；默认 0')
     p.add_argument('--matte-blackpoint', type=int, default=0, help='低于此 alpha 阈值的背景设透明；默认不处理')
@@ -833,6 +1419,11 @@ def main():
                    help='确认的污点位置和搜索半径，使用 EXIF 校正后的原图坐标，可重复')
     p.add_argument('--upscale-limit', type=float, default=2.0, help='插值放大上限 1–3 倍；不创造原图细节')
     a = p.parse_args()
+
+    if a.check_gpu:
+        info = check_gpu_environment()
+        print(json.dumps(info, ensure_ascii=sys.platform == 'win32', indent=2))
+        return
 
     if a.prepare_model is not None:
         try:

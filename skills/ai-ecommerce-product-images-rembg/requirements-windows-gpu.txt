@@ -1,0 +1,16 @@
+# Windows / Linux x64, Python 3.12 + NVIDIA CUDA 12 GPU (recommended for customer GPU PCs).
+# Bundles CUDA 12 + cuDNN 9 runtime wheels so no manual system CUDA Toolkit install is required.
+# IMPORTANT: Never install alongside CPU `onnxruntime`. If switching from CPU, run first:
+#   python -m pip uninstall -y onnxruntime onnxruntime-directml
+Pillow>=12.3,<14
+numpy>=2.3,<3
+scipy>=1.16.3,<2
+opencv-python-headless>=4.12,<5
+rembg[gpu]>=2.0.89
+onnxruntime-gpu>=1.21
+nvidia-cuda-runtime-cu12
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cufft-cu12
+nvidia-curand-cu12
+nvidia-nvjitlink-cu12

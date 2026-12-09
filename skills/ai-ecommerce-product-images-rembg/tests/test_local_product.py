@@ -122,6 +122,50 @@ class LocalProductTest(unittest.TestCase):
         self.assertTrue(report['unmatched_points'] or report['unrepaired_regions'])
         self.assertEqual(fixed.tobytes(), image.tobytes())
 
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'surface retouch requires OpenCV')
+    def test_auto_cleans_isolated_black_blotch_on_color_band_and_ribbed_cap_dust_without_touching_text_holes(self):
+        image = Image.new('RGBA', (260, 380))
+        draw = ImageDraw.Draw(image)
+        # Neutral body + bright teal band + ribbed white cap at bottom
+        draw.rectangle((20, 20, 240, 280), fill=(232, 230, 224, 255))
+        draw.rectangle((20, 40, 240, 125), fill=(18, 165, 138, 255))
+        # Isolated black smudge on uniform teal band (should auto-clean)
+        draw.ellipse((150, 74, 166, 90), fill=(22, 24, 23, 255))
+        # Dark printed marks grouped on the left of the same teal band (MUST NOT be touched)
+        for lx in (45, 55, 65):
+            draw.rectangle((lx, 74, lx + 4, 86), fill=(18, 20, 19, 255))
+        # White Chinese-character-like hollow box on teal band (interior hole MUST NOT be touched)
+        draw.rectangle((45, 140, 215, 250), fill=(24, 128, 118, 255))
+        draw.rectangle((80, 165, 120, 215), fill=(238, 238, 236, 255))
+        draw.rectangle((92, 178, 106, 202), fill=(28, 32, 30, 255))
+        draw.rectangle((130, 165, 175, 215), fill=(238, 238, 236, 255))
+        draw.rectangle((144, 178, 158, 202), fill=(28, 32, 30, 255))
+        # Ribbed white cap at bottom
+        for x in range(60, 200):
+            shade = 16 if x % 8 < 4 else 0
+            draw.line((x, 280, x, 365), fill=(222 - shade, 218 - shade, 210 - shade, 255))
+        # Isolated dark dust fleck on ribbed cap (should auto-clean & preserve ribs)
+        draw.rectangle((108, 318, 112, 322), fill=(95, 88, 82, 255))
+
+        fixed, report = local_product.clean_surface(image, automatic=True)
+        # Black blotch on teal band repaired back to teal
+        self.assertGreater(fixed.getpixel((158, 82))[1], 145)
+        # Dust fleck on ribbed cap repaired back to bright neutral cap stock
+        self.assertGreater(fixed.getpixel((110, 320))[0], 195)
+        # Hollow character boxes and grouped print on teal band remain completely untouched
+        self.assertEqual(fixed.getpixel((99, 190)), (28, 32, 30, 255))
+        self.assertEqual(fixed.getpixel((151, 190)), (28, 32, 30, 255))
+        self.assertEqual(fixed.getpixel((57, 80)), (18, 20, 19, 255))
+
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'surface retouch requires OpenCV')
+    def test_confirmed_stain_point_also_cleans_light_scuff_on_dark_panel(self):
+        image = Image.new('RGBA', (140, 140), (32, 95, 84, 255))
+        ImageDraw.Draw(image).ellipse((66, 66, 74, 74), fill=(225, 222, 215, 255))
+        fixed, report = local_product.clean_surface(image, [(70, 70, 10)], automatic=False)
+        self.assertGreater(report['pixels_changed'], 20)
+        self.assertLess(fixed.getpixel((70, 70))[0], 50)
+        self.assertGreater(fixed.getpixel((70, 70))[1], 80)
+
     def test_manual_matte_and_mismatched_mask(self):
         src=self.root/'source.png';Image.new('RGB',(100,80),(120,80,50)).save(src)
         mask=Image.new('L',(100,80),0); ImageDraw.Draw(mask).rectangle((25,10,75,70),fill=255); mask.save(self.root/'mask.png')
@@ -427,6 +471,218 @@ class LocalProductTest(unittest.TestCase):
                    return_value=['CUDAExecutionProvider', 'CPUExecutionProvider']):
             self.assertEqual(local_product.select_ort_providers('auto'),
                              ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+            self.assertEqual(local_product.select_ort_providers('gpu'),
+                             ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        with patch('onnxruntime.get_available_providers',
+                   return_value=['DmlExecutionProvider', 'CPUExecutionProvider']):
+            self.assertEqual(local_product.select_ort_providers('gpu'),
+                             ['DmlExecutionProvider', 'CPUExecutionProvider'])
+        with (patch('onnxruntime.get_available_providers', return_value=['CPUExecutionProvider']),
+              patch.object(local_product, 'detect_system_gpus', return_value=[
+                  {'vendor': 'nvidia', 'name': 'NVIDIA GeForce RTX 4060', 'driver': '560.70',
+                   'memory': '8188 MiB', 'recommended_device': 'cuda'}
+              ]),
+              patch.object(local_product, 'installed_ort_packages', return_value={'onnxruntime': '1.22.0'})):
+            with self.assertRaisesRegex(RuntimeError, 'requirements-windows-gpu.txt'):
+                local_product.select_ort_providers('gpu')
+
+    def test_dml_session_options_disable_mem_pattern_for_stability(self):
+        import onnxruntime as ort
+
+        opts = local_product.build_ort_session_options(providers=['DmlExecutionProvider', 'CPUExecutionProvider'])
+        self.assertFalse(opts.enable_mem_pattern)
+        self.assertEqual(opts.execution_mode, ort.ExecutionMode.ORT_SEQUENTIAL)
+
+    def test_device_gpu_rejects_silent_cpu_fallback_and_reports_gpu_when_active(self):
+        cache = self.root / 'gpu-cache'
+        model_file = cache / 'models' / 'birefnet-general' / 'birefnet-general.onnx'
+        model_file.parent.mkdir(parents=True)
+        model_file.touch()
+
+        class SilentFallbackSession:
+            def __init__(self):
+                self.inner_session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'])
+            @classmethod
+            def name(cls): return 'birefnet-general'
+            @classmethod
+            def download_models(cls, *a, **kw): return str(model_file)
+
+        class ActiveCudaSession:
+            def __init__(self):
+                self.inner_session = SimpleNamespace(
+                    get_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider']
+                )
+            @classmethod
+            def name(cls): return 'birefnet-general'
+            @classmethod
+            def download_models(cls, *a, **kw): return str(model_file)
+
+        env = {k: v for k, v in os.environ.items() if k != 'U2NET_HOME'}
+        env['REMBG_HOME'] = str(cache)
+        with (patch.dict(os.environ, env, clear=True),
+              patch('onnxruntime.get_available_providers',
+                    return_value=['CUDAExecutionProvider', 'CPUExecutionProvider']),
+              patch.object(local_product, '_rembg_session_classes',
+                           return_value={'birefnet-general': SilentFallbackSession}),
+              patch('rembg.new_session', return_value=SilentFallbackSession())):
+            with self.assertRaisesRegex(RuntimeError, '实际回退到了 CPUExecutionProvider'):
+                local_product.load_rembg_session('birefnet-general', device='gpu')
+
+        source = self.root / 'gpu-item.png'
+        img = Image.new('RGB', (140, 140), (242, 242, 242))
+        ImageDraw.Draw(img).rectangle((30, 25, 110, 115), fill=(40, 120, 80))
+        img.save(source)
+        fake_mask = Image.new('L', (140, 140), 0)
+        ImageDraw.Draw(fake_mask).rectangle((30, 25, 110, 115), fill=255)
+        out = self.root / 'gpu-out'
+        args = SimpleNamespace(
+            backend='auto', model='birefnet-general', device='gpu', threads=0, download_models=True,
+            post_process_mask=False, alpha_matting=False, am_fg=240, am_bg=10, am_erode=10,
+            vitmatte=False, vitmatte_model='small-distinctions-646', decontaminate=False,
+            mask=None, finish_recipe=None, rect=None, neutral_rect=None, edge_mode='auto',
+            no_cap_recovery=False, contract=0, feather=0, matte_blackpoint=0, matte_whitepoint=255,
+            strength=0.0, sharpness=0.0, size=256, fill=.96, keep_tilt=True, rotate=None,
+            keep_stains=True, stain_point=[], upscale_limit=2.0,
+        )
+        with (patch.dict(os.environ, env, clear=True),
+              patch('onnxruntime.get_available_providers',
+                    return_value=['CUDAExecutionProvider', 'CPUExecutionProvider']),
+              patch.object(local_product, '_rembg_session_classes',
+                           return_value={'birefnet-general': ActiveCudaSession}),
+              patch('rembg.new_session', return_value=ActiveCudaSession()),
+              patch('rembg.remove', return_value=fake_mask),
+              patch('sys.stderr', new=io.StringIO()) as err_buf):
+            summary = local_product.process_single(source, out, args, session_cache={})
+        self.assertEqual(summary['acceleration'], 'gpu')
+        self.assertEqual(summary['provider'], 'CUDAExecutionProvider')
+        self.assertIn('GPU 加速已启用：CUDAExecutionProvider', err_buf.getvalue())
+        report = json.loads((out / 'review.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['rembg']['acceleration'], 'gpu')
+        self.assertEqual(report['rembg']['active_provider'], 'CUDAExecutionProvider')
+
+    def test_auto_mode_warns_when_gpu_hardware_detected_but_only_cpu_ort_installed(self):
+        cache = self.root / 'warn-cache'
+        model_file = cache / 'models' / 'birefnet-general' / 'birefnet-general.onnx'
+        model_file.parent.mkdir(parents=True)
+        model_file.touch()
+
+        class CpuOnlySession:
+            def __init__(self):
+                self.inner_session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'])
+            @classmethod
+            def name(cls): return 'birefnet-general'
+            @classmethod
+            def download_models(cls, *a, **kw): return str(model_file)
+
+        env = {k: v for k, v in os.environ.items() if k != 'U2NET_HOME'}
+        env['REMBG_HOME'] = str(cache)
+        fake_gpus = [{
+            'vendor': 'nvidia', 'name': 'NVIDIA GeForce RTX 4070', 'driver': '560.94',
+            'memory': '12282 MiB', 'recommended_device': 'cuda',
+        }]
+        with (patch.dict(os.environ, env, clear=True),
+              patch('onnxruntime.get_available_providers', return_value=['CPUExecutionProvider']),
+              patch.object(local_product, 'detect_system_gpus', return_value=fake_gpus),
+              patch.object(local_product, 'installed_ort_packages', return_value={'onnxruntime': '1.22.0'}),
+              patch.object(local_product, '_rembg_session_classes',
+                           return_value={'birefnet-general': CpuOnlySession}),
+              patch('rembg.new_session', return_value=CpuOnlySession()),
+              patch('sys.stderr', new=io.StringIO()) as err_buf):
+            _, _, _, runtime_info = local_product.load_rembg_session('birefnet-general', device='auto')
+        self.assertEqual(runtime_info['acceleration'], 'cpu')
+        self.assertEqual(runtime_info['detected_gpus'], ['NVIDIA GeForce RTX 4070'])
+        self.assertIn('RTX 4070', runtime_info['gpu_warning'])
+        self.assertIn('requirements-windows-gpu.txt', err_buf.getvalue())
+
+    def test_check_gpu_environment_detects_package_conflict_and_verified_cuda(self):
+        fake_gpus = [{
+            'vendor': 'nvidia', 'name': 'NVIDIA GeForce RTX 4060', 'driver': '560.70',
+            'memory': '8188 MiB', 'recommended_device': 'cuda',
+        }]
+        with (patch.object(local_product, 'detect_system_gpus', return_value=fake_gpus),
+              patch.object(local_product, 'installed_ort_packages',
+                           return_value={'onnxruntime': '1.22.0', 'onnxruntime-gpu': '1.22.0'}),
+              patch('onnxruntime.get_available_providers', return_value=['CPUExecutionProvider'])):
+            report = local_product.check_gpu_environment()
+        self.assertTrue(report['has_gpu_hardware'])
+        self.assertTrue(report['package_conflict'])
+        self.assertFalse(report['gpu_ready'])
+        self.assertIn('uninstall', report['fix_hint'])
+
+        with (patch.object(local_product, 'detect_system_gpus', return_value=fake_gpus),
+              patch.object(local_product, 'installed_ort_packages',
+                           return_value={'onnxruntime-gpu': '1.22.0'}),
+              patch('onnxruntime.get_available_providers',
+                    return_value=['CUDAExecutionProvider', 'CPUExecutionProvider']),
+              patch.object(local_product, 'probe_ort_provider',
+                           return_value=(True, ['CUDAExecutionProvider'], None))):
+            ready_report = local_product.check_gpu_environment()
+        self.assertTrue(ready_report['gpu_ready'])
+        self.assertEqual(ready_report['active_provider'], 'CUDAExecutionProvider')
+        self.assertEqual(ready_report['recommended_device'], 'cuda')
+        self.assertIsNone(ready_report['fix_hint'])
+
+    def test_vitmatte_receives_gpu_providers_when_supported(self):
+        captured = {}
+        img = Image.new('RGB', (64, 64), (240, 240, 240))
+        mask = Image.new('L', (64, 64), 255)
+
+        def fake_vitmatte(rgb, alpha, *, variant='small-distinctions-646',
+                          foreground_threshold=240, background_threshold=10,
+                          erode_size=10, providers=None):
+            captured['providers'] = providers
+            return alpha
+
+        fake_mod = SimpleNamespace(vitmatte_alpha=fake_vitmatte)
+        fake_runtime = {
+            'device_requested': 'gpu', 'acceleration': 'gpu',
+            'active_provider': 'CUDAExecutionProvider', 'detected_gpus': [], 'gpu_warning': None,
+        }
+        with (patch.object(local_product, 'load_rembg_session',
+                           return_value=('birefnet-general', object(),
+                                         ['CUDAExecutionProvider', 'CPUExecutionProvider'], fake_runtime)),
+              patch('rembg.remove', return_value=mask),
+              patch.dict(sys.modules, {'rembg.matting': fake_mod})):
+            _, _, meta = local_product.rembg_mask(img, 'birefnet-general', device='gpu', vitmatte=True)
+        self.assertEqual(captured['providers'], ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        self.assertEqual(meta['acceleration'], 'gpu')
+        self.assertEqual(meta['vitmatte'], 'vitmatte-small-distinctions-646')
+
+    def test_windows10_gpu_detection_handles_old_nvidia_driver_chinese_virtual_adapters_and_vcredist(self):
+        self.assertTrue(local_product._is_virtual_gpu_name('Microsoft 基本显示适配器'))
+        self.assertTrue(local_product._is_virtual_gpu_name('Microsoft 远程显示适配器'))
+        self.assertFalse(local_product._is_virtual_gpu_name('NVIDIA GeForce RTX 3060'))
+
+        # Old Windows 10 NVIDIA driver (< 527.41) flags driver_too_old_for_cuda12 and suggests DirectML.
+        old_nvsmi = SimpleNamespace(returncode=0, stdout='NVIDIA GeForce GTX 1660, 516.94, 6144 MiB\n')
+        with (patch.object(local_product.sys, 'platform', 'win32'),
+              patch.object(local_product, '_find_nvidia_smi', return_value=r'C:\Windows\System32\nvidia-smi.exe'),
+              patch('subprocess.run', return_value=old_nvsmi)):
+            gpus = local_product.detect_system_gpus()
+        self.assertEqual(len(gpus), 1)
+        self.assertTrue(gpus[0]['driver_too_old_for_cuda12'])
+        self.assertEqual(gpus[0]['recommended_device'], 'dml')
+        with patch.object(local_product, '_windows_vc_runtime_present', return_value=False):
+            hint = local_product.gpu_setup_hint(gpus, {'onnxruntime': '1.22.0'})
+        self.assertIn('vc_redist.x64.exe', hint)
+        self.assertIn('527.41', hint)
+        self.assertIn('requirements-windows-dml.txt', hint)
+
+        # Windows 10 hybrid laptop (Intel iGPU + AMD Radeon + Chinese virtual adapter) ranks discrete first.
+        ps_out = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                'Microsoft 基本显示适配器|Microsoft\n'
+                'Intel(R) UHD Graphics 630|Intel Corporation\n'
+                'AMD Radeon RX 6600|Advanced Micro Devices, Inc.\n'
+            ),
+        )
+        with (patch.object(local_product.sys, 'platform', 'win32'),
+              patch.object(local_product, '_find_nvidia_smi', return_value=None),
+              patch('subprocess.run', return_value=ps_out)):
+            win_gpus = local_product.detect_system_gpus()
+        self.assertEqual([g['name'] for g in win_gpus], ['AMD Radeon RX 6600', 'Intel(R) UHD Graphics 630'])
+        self.assertEqual(win_gpus[0]['recommended_device'], 'dml')
 
     def test_missing_weights_reports_expected_path_without_creating_output(self):
         source = self.root / '商品 原照.png'
@@ -509,5 +765,61 @@ class LocalProductTest(unittest.TestCase):
                 self.assertEqual(Path(report['finish_recipe']), recipe.resolve())
                 self.assertEqual(report['mask_backend'], backend)
                 self.assertEqual(report['tone']['method'], method)
+
+    @unittest.skipUnless(importlib.util.find_spec('cv2'), 'white-bg fringe trim requires OpenCV')
+    def test_white_bg_dark_fringe_trims_halo_and_lobe_without_eating_interior_print(self):
+        from product_edges import recover_retracted_edge_rgb, trim_white_bg_dark_fringe
+
+        # Synthetic white-background tube with:
+        # 1) 3px dark-gray halo along top edge (y=40..42)
+        # 2) protruding 5px dark-gray lobe along left middle edge (x=115..121, y=150..240)
+        # 3) interior black printed text 4px inside the right edge (must NOT be retracted)
+        w, h = 400, 420
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        # Tube body (bright pale white packaging)
+        draw.rectangle((120, 43, 280, 360), fill=(238, 238, 236))
+        # Dark gray residual top halo (3px)
+        draw.rectangle((120, 40, 280, 42), fill=(150, 150, 150))
+        # Protruding left middle gray lobe (sticks out 6px from x=120 with ~2px inner overlap)
+        draw.ellipse((114, 150, 122, 240), fill=(140, 140, 140))
+        # Interior dark text strokes inside right edge (4px from right edge)
+        for ty in range(120, 220, 14):
+            draw.rectangle((272, ty, 276, ty + 6), fill=(60, 60, 60))
+
+        # Initial coarse mask includes top halo AND protruding left lobe (just like birefnet on white bg)
+        mask = Image.new('L', (w, h), 0)
+        md = ImageDraw.Draw(mask)
+        md.rectangle((120, 40, 280, 360), fill=255)
+        md.ellipse((114, 150, 122, 240), fill=255)
+
+        trimmed, fix_depth, report = trim_white_bg_dark_fringe(img, mask)
+        self.assertTrue(report['applied'])
+        kinds = {span['kind'] for span in report['spans']}
+        self.assertIn('thin-halo', kinds)
+        self.assertIn('protruding-lobe', kinds)
+        # Top dark halo erased cleanly
+        self.assertLess(trimmed.getpixel((200, 40)), 20)
+        self.assertLess(trimmed.getpixel((200, 41)), 40)
+        self.assertGreater(trimmed.getpixel((200, 46)), 240)
+        # Left protruding gray lobe erased flush with x=120
+        self.assertEqual(trimmed.getpixel((116, 195)), 0)
+        self.assertGreater(trimmed.getpixel((123, 195)), 240)
+        # Right edge with interior text NOT bitten into
+        self.assertEqual(trimmed.getpixel((279, 160)), 255)
+        # RGB recovery cleans feathered gray along left lobe seam
+        rgba = img.copy()
+        rgba.putalpha(trimmed)
+        cleaned = recover_retracted_edge_rgb(rgba, fix_depth)
+        self.assertGreater(min(cleaned.getpixel((121, 195))[:3]), 220)
+
+        # Non-white studio gray background must skip cleanly
+        gray_bg = Image.new('RGB', (w, h), (190, 190, 190))
+        gray_bg.paste(img.crop((110, 35, 290, 365)), (110, 35))
+        untouched, no_fix, skip_report = trim_white_bg_dark_fringe(gray_bg, mask)
+        self.assertFalse(skip_report['applied'])
+        self.assertEqual(skip_report['reason'], 'non-white-background')
+        self.assertIsNone(no_fix)
+        self.assertEqual(untouched.tobytes(), mask.tobytes())
 
 if __name__=='__main__': unittest.main()
